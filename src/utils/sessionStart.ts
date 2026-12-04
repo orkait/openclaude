@@ -6,7 +6,11 @@ import { withDiagnosticsTiming } from './diagLogs.js'
 import { isBareMode } from './envUtils.js'
 import { updateWatchPaths } from './hooks/fileChangedWatcher.js'
 import { shouldAllowManagedHooksOnly } from './hooks/hooksConfigSnapshot.js'
-import { executeSessionStartHooks, executeSetupHooks } from './hooks.js'
+import {
+  executeSessionStartHooks,
+  executeSetupHooks,
+  orderHookContextsForCache,
+} from './hooks.js'
 import { logError } from './log.js'
 import { loadPluginHooks } from './plugins/loadPluginHooks.js'
 
@@ -109,7 +113,7 @@ export async function processSessionStartHooks(
         errorMessage.includes('schema')
       ) {
         userGuidance =
-          'This appears to be a configuration issue. Check your plugin settings in .claude/settings.json'
+          'This appears to be a configuration issue. Check your plugin settings in .openclaude/settings.json'
       } else {
         userGuidance =
           'Please fix the plugin configuration or remove problematic plugins from your settings.'
@@ -163,7 +167,7 @@ export async function processSessionStartHooks(
   if (additionalContexts.length > 0) {
     const contextMessage = createAttachmentMessage({
       type: 'hook_additional_context',
-      content: additionalContexts,
+      content: orderHookContextsForCache(additionalContexts),
       hookName: 'SessionStart',
       toolUseID: 'SessionStart',
       hookEvent: 'SessionStart',
@@ -220,7 +224,7 @@ export async function processSetupHooks(
   if (additionalContexts.length > 0) {
     const contextMessage = createAttachmentMessage({
       type: 'hook_additional_context',
-      content: additionalContexts,
+      content: orderHookContextsForCache(additionalContexts),
       hookName: 'Setup',
       toolUseID: 'Setup',
       hookEvent: 'Setup',
