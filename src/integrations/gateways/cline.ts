@@ -3,7 +3,7 @@ import { defineGateway } from '../define.js'
 /**
  * Cline subscription provider. Reuses a logged-in Cline account
  * (the `cline-pass` / WorkOS OAuth subscription) as an OpenAI-compatible
- * endpoint. Activated with CLAUDE_CODE_USE_CLINE=1.
+ * endpoint. Activated with OPENCLAUDE_USE_CLINE=1.
  *
  * Auth is not an API key: the runtime reads and refreshes the WorkOS token
  * Cline stores in ~/.cline/data/settings/providers.json. See
@@ -24,10 +24,10 @@ export default defineGateway({
     authMode: 'none',
     dedicatedCredentialsOnly: true,
     setupPrompt:
-      'Sign in with the Cline app or CLI first, then set CLAUDE_CODE_USE_CLINE=1. No API key needed.',
+      'Sign in with the Cline app or CLI first, then set OPENCLAUDE_USE_CLINE=1. No API key needed.',
   },
   startup: {
-    enablementEnvVar: 'CLAUDE_CODE_USE_CLINE',
+    enablementEnvVar: 'OPENCLAUDE_USE_CLINE',
     probeReadiness: 'openai-compatible-models',
   },
   transportConfig: {
@@ -39,14 +39,14 @@ export default defineGateway({
   },
   preset: {
     id: 'cline',
-    description: 'Cline subscription (sign in to Cline, set CLAUDE_CODE_USE_CLINE=1)',
+    description: 'Cline subscription (sign in to Cline, set OPENCLAUDE_USE_CLINE=1)',
     modelEnvVars: ['CLINE_MODEL', 'OPENAI_MODEL'],
     vendorId: 'openai',
   },
   validation: {
     kind: 'credential-env',
     routing: {
-      enablementEnvVar: 'CLAUDE_CODE_USE_CLINE',
+      enablementEnvVar: 'OPENCLAUDE_USE_CLINE',
     },
     // Credentials live in ~/.cline/data/settings/providers.json, resolved and
     // refreshed at request time, so no env credential is required here.

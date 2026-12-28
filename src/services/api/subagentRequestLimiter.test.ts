@@ -6,7 +6,7 @@ import {
   withSubagentRequestSlot,
 } from './subagentRequestLimiter.js'
 
-const LIMIT_ENV = 'CLAUDE_CODE_MAX_CONCURRENT_SUBAGENT_REQUESTS'
+const LIMIT_ENV = 'OPENCLAUDE_MAX_CONCURRENT_SUBAGENT_REQUESTS'
 const SUBAGENT_SOURCE = 'agent:custom'
 const MAIN_SOURCE = 'repl_main_thread'
 

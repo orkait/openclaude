@@ -22,7 +22,9 @@ function makeJwt(payload: Record<string, unknown>): string {
   return `${header}.${body}.sig`
 }
 
+const originalFetch = globalThis.fetch
 const originalEnv = {
+  OPENCLAUDE_USE_CLINE: process.env.OPENCLAUDE_USE_CLINE,
   CLINE_CONFIG_PATH: process.env.CLINE_CONFIG_PATH,
   CLINE_DIR: process.env.CLINE_DIR,
   CLINE_PROVIDER_ID: process.env.CLINE_PROVIDER_ID,
@@ -42,6 +44,7 @@ beforeEach(() => {
 
 afterEach(() => {
   mock.restore()
+  globalThis.fetch = originalFetch
   rmSync(tmpDir, { recursive: true, force: true })
   for (const [k, v] of Object.entries(originalEnv)) {
     if (v === undefined) delete process.env[k]
@@ -84,14 +87,14 @@ test('isClineBaseUrl matches the cline gateway host only', () => {
 })
 
 test('shouldUseClineAuth triggers on flag or cline base url', () => {
-  delete process.env.CLAUDE_CODE_USE_CLINE
+  delete process.env.OPENCLAUDE_USE_CLINE
   expect(shouldUseClineAuth('https://api.cline.bot/api/v1')).toBe(true)
   expect(shouldUseClineAuth('https://api.openai.com/v1')).toBe(false)
-  process.env.CLAUDE_CODE_USE_CLINE = '1'
+  process.env.OPENCLAUDE_USE_CLINE = '1'
   try {
     expect(shouldUseClineAuth('https://api.openai.com/v1')).toBe(true)
   } finally {
-    delete process.env.CLAUDE_CODE_USE_CLINE
+    delete process.env.OPENCLAUDE_USE_CLINE
   }
 })
 

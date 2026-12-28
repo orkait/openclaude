@@ -1719,7 +1719,7 @@ export function resolveActiveRouteIdFromEnv(
 ): string | null {
   const clineEndpoint = processEnv.OPENAI_BASE_URL || processEnv.OPENAI_API_BASE
   if (
-    (isEnvTruthy(processEnv.CLAUDE_CODE_USE_CLINE) ||
+    (isEnvTruthy(processEnv.OPENCLAUDE_USE_CLINE) ||
       processEnv.OPENCLAUDE_PROVIDER_ROUTE_ID === 'cline' ||
       options?.activeProfileProvider === 'cline') &&
     (!clineEndpoint || isClinePassBaseUrl(clineEndpoint))

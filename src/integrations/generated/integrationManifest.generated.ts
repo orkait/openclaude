@@ -166,7 +166,7 @@ export const PROVIDER_PRESET_MANIFEST = [
     "routeId": "cline",
     "vendorId": "openai",
     "gatewayId": "cline",
-    "description": "Cline subscription (sign in to Cline, set CLAUDE_CODE_USE_CLINE=1)",
+    "description": "Cline subscription (sign in to Cline, set OPENCLAUDE_USE_CLINE=1)",
     "modelEnvVars": [
       "CLINE_MODEL",
       "OPENAI_MODEL"

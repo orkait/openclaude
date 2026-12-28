@@ -30,7 +30,7 @@ const dependencies = {
 test('Cline sends the selected effort in the reasoning object', async () => {
   await ensureIntegrationsLoaded()
   const model = 'cline-pass/glm-5.2'
-  const processEnv = { CLAUDE_CODE_USE_CLINE: '1', OPENAI_BASE_URL: 'https://api.cline.bot/api/v1' }
+  const processEnv = { OPENCLAUDE_USE_CLINE: '1', OPENAI_BASE_URL: 'https://api.cline.bot/api/v1' }
   const { body } = prepareOpenAIRequest({
     request: resolveProviderRequest({ model, processEnv, reasoningEffortOverride: 'xhigh' }),
     requestProcessEnv: processEnv,

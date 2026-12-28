@@ -402,7 +402,7 @@ test('disables local toolless retry for non-Ollama local endpoints', () => {
 })
 
 test('cline mode defaults to cline endpoint and namespaces the model', () => {
-  process.env.CLAUDE_CODE_USE_CLINE = '1'
+  process.env.OPENCLAUDE_USE_CLINE = '1'
   process.env.CLINE_MODEL_TYPE = 'cline-pass'
   delete process.env.OPENAI_BASE_URL
   delete process.env.OPENAI_MODEL
@@ -418,7 +418,7 @@ test('cline mode defaults to cline endpoint and namespaces the model', () => {
       'cline-pass/deepseek-v4-pro',
     )
   } finally {
-    delete process.env.CLAUDE_CODE_USE_CLINE
+    delete process.env.OPENCLAUDE_USE_CLINE
     delete process.env.CLINE_MODEL_TYPE
   }
 })

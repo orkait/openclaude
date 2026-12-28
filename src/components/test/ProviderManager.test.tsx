@@ -164,6 +164,7 @@ const PRESET_ORDER = [
   'Atlas Cloud',
   'Azure OpenAI',
   'Bankr',
+  'Cline',
   'ClinePass',
   'Cloudflare Workers AI',
   'Command Code',

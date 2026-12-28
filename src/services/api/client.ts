@@ -837,7 +837,7 @@ export async function getAnthropicClient({
     useXaiEnvOnlyProvider ||
     useNearaiEnvOnlyProvider ||
     useFireworksEnvOnlyProvider ||
-    isEnvTruthy(process.env.CLAUDE_CODE_USE_CLINE) ||
+    isEnvTruthy(process.env.OPENCLAUDE_USE_CLINE) ||
     useAimlapiEnvOnlyProvider ||
     useApismartEnvOnlyProvider ||
     useConcentrateEnvOnlyProvider ||
