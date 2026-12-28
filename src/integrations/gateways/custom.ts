@@ -12,19 +12,15 @@ function getContextWindow(value: unknown): number | undefined {
   return undefined
 }
 
-function getModelInfo(raw: unknown): Record<string, unknown> | undefined {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return undefined
-  }
-  const modelInfo = (raw as { model_info?: unknown }).model_info
-  return modelInfo && typeof modelInfo === 'object' && !Array.isArray(modelInfo)
-    ? (modelInfo as Record<string, unknown>)
+function getObject(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
     : undefined
 }
 
 export default defineGateway({
   id: 'custom',
-  label: 'Custom OpenAI-compatible',
+  label: 'Custom (OpenAI-compatible)',
   category: 'hosted',
   defaultModel: 'llama3.1:8b',
   supportsModelRouting: true,
@@ -42,8 +38,8 @@ export default defineGateway({
   preset: {
     id: 'custom',
     description: 'Any OpenAI-compatible provider',
-    label: 'Custom',
-    name: 'Custom OpenAI-compatible',
+    label: 'Custom (OpenAI-compatible)',
+    name: 'Custom (OpenAI-compatible)',
     apiKeyEnvVars: ['OPENAI_API_KEYS', 'OPENAI_API_KEY'],
     baseUrlEnvVars: ['OPENAI_BASE_URL', 'OPENAI_API_BASE'],
     modelEnvVars: ['OPENAI_MODEL'],
@@ -64,8 +60,11 @@ export default defineGateway({
         if (!modelId) {
           return null
         }
-        const modelInfo = getModelInfo(raw)
+        const modelInfo = getObject(model.model_info)
         const contextWindow =
+          // llama.cpp routers can advertise the training limit in context_length.
+          // Prefer the window allocated to each slot.
+          getContextWindow(getObject(model.meta)?.n_ctx) ??
           getContextWindow(model.context_length) ??
           getContextWindow(model.context_window) ??
           getContextWindow(model.max_model_len) ??

@@ -23,13 +23,15 @@ import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
 } from '../../services/analytics/index.js'
-import { getAutoCompactThreshold } from '../../services/compact/autoCompact.js'
+import {
+  getAutoCompactThreshold,
+  isAutoCompactEnabled,
+} from '../../services/compact/autoCompact.js'
 import {
   buildPostCompactMessages,
   compactConversation,
   ERROR_MESSAGE_USER_ABORT,
 } from '../../services/compact/compact.js'
-import { resetMicrocompactState } from '../../services/compact/microCompact.js'
 import type { AppState } from '../../state/AppState.js'
 import type { Tool, ToolUseContext } from '../../Tool.js'
 import { appendTeammateMessage } from '../../tasks/InProcessTeammateTask/InProcessTeammateTask.js'
@@ -46,6 +48,9 @@ import {
 } from '../../tasks/LocalAgentTask/LocalAgentTask.js'
 import type { CustomAgentDefinition } from '../../tools/AgentTool/loadAgentsDir.js'
 import { runAgent } from '../../tools/AgentTool/runAgent.js'
+import {
+  registerInterruptionController,
+} from '../interruptionTrace.js'
 import { awaitClassifierAutoApproval } from '../../tools/BashTool/bashPermissions.js'
 import { BASH_TOOL_NAME } from '../../tools/BashTool/toolName.js'
 import { SEND_MESSAGE_TOOL_NAME } from '../../tools/SendMessageTool/constants.js'
@@ -70,16 +75,34 @@ import { count } from '../array.js'
 import { logForDebugging } from '../debug.js'
 import { cloneFileStateCache } from '../fileStateCache.js'
 import {
+  getMaxActiveMessagesHardCap,
+  isAboveMaxActiveMessagesLimit,
+  parseMaxActiveMessagesLimit,
+  resolveMaxActiveMessagesLimit,
+} from '../maxActiveMessages.js'
+import {
+  getGlobalConfig,
+  isValidMaxMessagesCompactionThreshold,
+  normalizeMaxMessagesCompactionThreshold,
+} from '../config.js'
+import {
   SUBAGENT_REJECT_MESSAGE,
   SUBAGENT_REJECT_MESSAGE_WITH_REASON_PREFIX,
 } from '../messages.js'
 import type { ModelAlias } from '../model/aliases.js'
 import {
   applyPermissionUpdates,
+  filterPermissionRequestHookUpdates,
   persistPermissionUpdates,
 } from '../permissions/PermissionUpdate.js'
 import type { PermissionUpdate } from '../permissions/PermissionUpdateSchema.js'
-import { hasPermissionsToUseTool } from '../permissions/permissions.js'
+import {
+  checkWriteBoundaryForAskRule,
+  enforceForcedAllowWriteBoundary,
+  hasPermissionsToUseTool,
+  revalidatePlanModePermissionAllowWithRaceGuard,
+  resolvePermissionPromptSuppression,
+} from '../permissions/permissions.js'
 import { emitTaskTerminatedSdk } from '../sdkEventQueue.js'
 import { sleep } from '../sleep.js'
 import { jsonStringify } from '../slowOperations.js'
@@ -108,6 +131,7 @@ import {
   sendPermissionRequestViaMailbox,
 } from './permissionSync.js'
 import { TEAMMATE_SYSTEM_PROMPT_ADDENDUM } from './teammatePromptAddendum.js'
+import { createInProcessPermissionAbortCompleter } from './inProcessPermissionAbort.js'
 
 type SetAppStateFn = (updater: (prev: AppState) => AppState) => void
 
@@ -125,7 +149,7 @@ const PERMISSION_POLL_INTERVAL_MS = 500
  * sends a permission request to the leader's inbox, waits for the response
  * in the teammate's own mailbox.
  */
-function createInProcessCanUseTool(
+export function createInProcessCanUseTool(
   identity: TeammateIdentity,
   abortController: AbortController,
   onPermissionWaitMs?: (waitMs: number) => void,
@@ -138,12 +162,45 @@ function createInProcessCanUseTool(
     toolUseID,
     forceDecision,
   ) => {
+    const guardExternalApproval = async (
+      finalInput: Record<string, unknown>,
+      permissionUpdates: PermissionUpdate[],
+    ): Promise<
+      | { decision: PermissionDecision; permissionUpdates: [] }
+      | { decision: null; permissionUpdates: PermissionUpdate[] }
+    > => {
+      const planModeWasActive =
+        toolUseContext.getAppState().toolPermissionContext.mode === 'plan'
+      const decision =
+        await revalidatePlanModePermissionAllowWithRaceGuard(
+          tool,
+          input,
+          finalInput,
+          toolUseContext,
+          planModeWasActive,
+        )
+      const enforcePlanMode =
+        planModeWasActive ||
+        toolUseContext.getAppState().toolPermissionContext.mode === 'plan'
+      if (decision) {
+        return { decision, permissionUpdates: [] }
+      }
+      return {
+        decision: null,
+        permissionUpdates: filterPermissionRequestHookUpdates(
+          permissionUpdates,
+          enforcePlanMode ||
+            toolUseContext.getAppState().toolPermissionContext.mode === 'plan',
+        ),
+      }
+    }
+
     const shouldBypassForcedAsk =
       forceDecision?.behavior === 'ask' &&
       toolUseContext.getAppState().toolPermissionContext.mode === 'fullAccess'
     const result =
       forceDecision !== undefined && !shouldBypassForcedAsk
-        ? forceDecision
+        ? enforceForcedAllowWriteBoundary(tool, input, toolUseContext, forceDecision)
         : await hasPermissionsToUseTool(
         tool,
         input,
@@ -154,7 +211,9 @@ function createInProcessCanUseTool(
 
     // Pass through allow/deny decisions directly
     if (result.behavior !== 'ask') {
-      return result
+      return resolvePermissionPromptSuppression(
+        tool, input, toolUseContext, toolUseID, result,
+      )
     }
 
     // For bash commands, try classifier auto-approval before showing leader dialog.
@@ -171,6 +230,13 @@ function createInProcessCanUseTool(
         toolUseContext.options.isNonInteractiveSession,
       )
       if (classifierDecision) {
+        const approval = await guardExternalApproval(
+          input as Record<string, unknown>,
+          [],
+        )
+        if (approval.decision) {
+          return approval.decision
+        }
         return {
           behavior: 'allow',
           updatedInput: input as Record<string, unknown>,
@@ -178,6 +244,15 @@ function createInProcessCanUseTool(
         }
       }
     }
+
+    const decision = await resolvePermissionPromptSuppression(
+      tool,
+      input,
+      toolUseContext,
+      toolUseID,
+      result,
+    )
+    if (decision.behavior !== 'ask') return decision
 
     // Check if aborted before showing UI
     if (abortController.signal.aborted) {
@@ -201,7 +276,6 @@ function createInProcessCanUseTool(
     // Standard path: use ToolUseConfirm dialog with worker badge
     if (setToolUseConfirmQueue) {
       return new Promise<PermissionDecision>(resolve => {
-        let decisionMade = false
         const permissionStartMs = Date.now()
 
         // Report permission wait time to the caller so it can be
@@ -210,19 +284,20 @@ function createInProcessCanUseTool(
           onPermissionWaitMs?.(Date.now() - permissionStartMs)
         }
 
-        const onAbortListener = () => {
-          if (decisionMade) return
-          decisionMade = true
-          reportPermissionWait()
-          resolve({ behavior: 'ask', message: SUBAGENT_REJECT_MESSAGE })
-          setToolUseConfirmQueue(queue =>
-            queue.filter(item => item.toolUseID !== toolUseID),
-          )
-        }
+        const completion = createInProcessPermissionAbortCompleter(
+          abortController.signal,
+          () => {
+            reportPermissionWait()
+            resolve({ behavior: 'ask', message: SUBAGENT_REJECT_MESSAGE })
+            setToolUseConfirmQueue(queue =>
+              queue.filter(item => item.toolUseID !== toolUseID),
+            )
+          },
+        )
 
-        abortController.signal.addEventListener('abort', onAbortListener, {
-          once: true,
-        })
+        if (completion.isSettled()) {
+          return
+        }
 
         setToolUseConfirmQueue(queue => [
           ...queue,
@@ -241,15 +316,8 @@ function createInProcessCanUseTool(
             onUserInteraction() {
               // No-op for teammates (no classifier auto-approval)
             },
-            onAbort() {
-              if (decisionMade) return
-              decisionMade = true
-              abortController.signal.removeEventListener(
-                'abort',
-                onAbortListener,
-              )
-              reportPermissionWait()
-              resolve({ behavior: 'ask', message: SUBAGENT_REJECT_MESSAGE })
+            onAbort(source, causalEventId) {
+              completion.completeAbort(source, causalEventId)
             },
             async onAllow(
               updatedInput: Record<string, unknown>,
@@ -257,31 +325,41 @@ function createInProcessCanUseTool(
               feedback?: string,
               contentBlocks?: ContentBlockParam[],
             ) {
-              if (decisionMade) return
-              decisionMade = true
-              abortController.signal.removeEventListener(
-                'abort',
-                onAbortListener,
-              )
+              if (!completion.claim()) return
               reportPermissionWait()
-              persistPermissionUpdates(permissionUpdates)
+              const approval = await guardExternalApproval(
+                updatedInput,
+                permissionUpdates,
+              )
+              if (approval.decision) {
+                resolve(approval.decision)
+                return
+              }
+              const liveContext =
+                toolUseContext.getAppState().toolPermissionContext
+              const updatesToApply = filterPermissionRequestHookUpdates(
+                approval.permissionUpdates,
+                liveContext.mode === 'plan',
+              )
+              const updatedContext = applyPermissionUpdates(
+                liveContext,
+                updatesToApply,
+              )
+              const setToolPermissionContext = getLeaderSetToolPermissionContext()
+              const boundary =
+                checkWriteBoundaryForAskRule(tool, updatedInput, updatedContext) ??
+                (!setToolPermissionContext
+                  ? checkWriteBoundaryForAskRule(tool, updatedInput, liveContext)
+                  : null)
+              if (boundary) {
+                resolve(boundary)
+                return
+              }
+              persistPermissionUpdates(updatesToApply)
               // Write back permission updates to the leader's shared context
-              if (permissionUpdates.length > 0) {
-                const setToolPermissionContext =
-                  getLeaderSetToolPermissionContext()
-                if (setToolPermissionContext) {
-                  const currentAppState = toolUseContext.getAppState()
-                  const updatedContext = applyPermissionUpdates(
-                    currentAppState.toolPermissionContext,
-                    permissionUpdates,
-                  )
-                  // Preserve the leader's mode to prevent workers'
-                  // transformed 'acceptEdits' context from leaking back
-                  // to the coordinator
-                  setToolPermissionContext(updatedContext, {
-                    preserveMode: true,
-                  })
-                }
+              if (updatesToApply.length > 0 && setToolPermissionContext) {
+                // Keep the leader's mode when publishing worker updates.
+                setToolPermissionContext(updatedContext, { preserveMode: true })
               }
               const trimmedFeedback = feedback?.trim()
               resolve({
@@ -294,12 +372,7 @@ function createInProcessCanUseTool(
               })
             },
             onReject(feedback?: string, contentBlocks?: ContentBlockParam[]) {
-              if (decisionMade) return
-              decisionMade = true
-              abortController.signal.removeEventListener(
-                'abort',
-                onAbortListener,
-              )
+              if (!completion.claim()) return
               reportPermissionWait()
               const message = feedback
                 ? `${SUBAGENT_REJECT_MESSAGE_WITH_REASON_PREFIX}${feedback}`
@@ -307,7 +380,7 @@ function createInProcessCanUseTool(
               resolve({ behavior: 'ask', message, contentBlocks })
             },
             async recheckPermission() {
-              if (decisionMade) return
+              if (completion.isSettled()) return
               const freshResult = await hasPermissionsToUseTool(
                 tool,
                 input,
@@ -315,12 +388,10 @@ function createInProcessCanUseTool(
                 assistantMessage,
                 toolUseID,
               )
-              if (freshResult.behavior === 'allow') {
-                decisionMade = true
-                abortController.signal.removeEventListener(
-                  'abort',
-                  onAbortListener,
-                )
+              if (
+                freshResult.behavior === 'allow' &&
+                completion.claim()
+              ) {
                 reportPermissionWait()
                 setToolUseConfirmQueue(queue =>
                   queue.filter(item => item.toolUseID !== toolUseID),
@@ -350,23 +421,70 @@ function createInProcessCanUseTool(
         workerColor: identity.color,
         teamName: identity.teamName,
       })
+      let pollInterval: ReturnType<typeof setInterval> | undefined
+
+      function cleanup() {
+        if (pollInterval !== undefined) {
+          clearInterval(pollInterval)
+        }
+        unregisterPermissionCallback(request.id)
+      }
+
+      const completion = createInProcessPermissionAbortCompleter(
+        abortController.signal,
+        () => {
+          cleanup()
+          resolve({ behavior: 'ask', message: SUBAGENT_REJECT_MESSAGE })
+        },
+      )
+
+      if (completion.isSettled()) {
+        return
+      }
 
       // Register callback to be invoked when the leader responds
       registerPermissionCallback({
         requestId: request.id,
         toolUseId: toolUseID,
-        onAllow(
+        async onAllow(
           updatedInput: Record<string, unknown> | undefined,
           permissionUpdates: PermissionUpdate[],
           _feedback?: string,
           contentBlocks?: ContentBlockParam[],
         ) {
+          if (!completion.claim()) return
           cleanup()
-          persistPermissionUpdates(permissionUpdates)
           const finalInput =
             updatedInput && Object.keys(updatedInput).length > 0
               ? updatedInput
               : input
+          const approval = await guardExternalApproval(
+            finalInput,
+            permissionUpdates,
+          )
+          if (approval.decision) {
+            resolve(approval.decision)
+            return
+          }
+          const liveContext =
+            toolUseContext.getAppState().toolPermissionContext
+          const updatesToApply = filterPermissionRequestHookUpdates(
+            approval.permissionUpdates,
+            liveContext.mode === 'plan',
+          )
+          // The mailbox persists updates without publishing live directories.
+          const boundary =
+            checkWriteBoundaryForAskRule(tool, finalInput, liveContext) ??
+            checkWriteBoundaryForAskRule(
+              tool,
+              finalInput,
+              applyPermissionUpdates(liveContext, updatesToApply),
+            )
+          if (boundary) {
+            resolve(boundary)
+            return
+          }
+          persistPermissionUpdates(updatesToApply)
           resolve({
             behavior: 'allow',
             updatedInput: finalInput,
@@ -375,6 +493,7 @@ function createInProcessCanUseTool(
           })
         },
         onReject(feedback?: string, contentBlocks?: ContentBlockParam[]) {
+          if (!completion.claim()) return
           cleanup()
           const message = feedback
             ? `${SUBAGENT_REJECT_MESSAGE_WITH_REASON_PREFIX}${feedback}`
@@ -387,11 +506,10 @@ function createInProcessCanUseTool(
       void sendPermissionRequestViaMailbox(request)
 
       // Poll teammate's mailbox for the response
-      const pollInterval = setInterval(
-        async (abortController, cleanup, resolve, identity, request) => {
+      pollInterval = setInterval(
+        async (completion, identity, request) => {
           if (abortController.signal.aborted) {
-            cleanup()
-            resolve({ behavior: 'ask', message: SUBAGENT_REJECT_MESSAGE })
+            completion.completeSignalAbort()
             return
           }
 
@@ -429,27 +547,10 @@ function createInProcessCanUseTool(
           }
         },
         PERMISSION_POLL_INTERVAL_MS,
-        abortController,
-        cleanup,
-        resolve,
+        completion,
         identity,
         request,
       )
-
-      const onAbortListener = () => {
-        cleanup()
-        resolve({ behavior: 'ask', message: SUBAGENT_REJECT_MESSAGE })
-      }
-
-      abortController.signal.addEventListener('abort', onAbortListener, {
-        once: true,
-      })
-
-      function cleanup() {
-        clearInterval(pollInterval)
-        unregisterPermissionCallback(request.id)
-        abortController.signal.removeEventListener('abort', onAbortListener)
-      }
     })
   }
 }
@@ -1083,6 +1184,12 @@ export async function runInProcessTeammate(
       // This allows Escape to stop current work without killing the whole teammate.
       // The lifecycle abortController still kills the whole teammate if needed.
       const currentWorkAbortController = createAbortController()
+      registerInterruptionController(currentWorkAbortController, {
+        subsystem: 'in_process_teammate',
+        controllerRole: 'subagent-turn',
+        subagentId: identity.agentId,
+        querySource: 'agent:custom',
+      })
 
       // Store the work controller in task state so UI can abort it
       updateTaskState(
@@ -1100,12 +1207,43 @@ export async function runInProcessTeammate(
       // Check if compaction is needed before building context
       let contextMessages = allMessages
       const tokenCount = tokenCountWithEstimation(allMessages)
-      if (
-        tokenCount >
-        getAutoCompactThreshold(toolUseContext.options.mainLoopModel)
-      ) {
+      const configuredMessageThreshold =
+        getGlobalConfig().maxMessagesCompactionThreshold
+      const legacyMessageThreshold = parseMaxActiveMessagesLimit(
+        process.env.OPENCLAUDE_MAX_ACTIVE_MESSAGES,
+      )
+      const hasExplicitMessageCountThreshold =
+        configuredMessageThreshold !== undefined &&
+        isValidMaxMessagesCompactionThreshold(configuredMessageThreshold) &&
+        configuredMessageThreshold !== 'off'
+      const hasLegacyMessageCountThreshold =
+        (configuredMessageThreshold === undefined ||
+          configuredMessageThreshold === 'off') &&
+        legacyMessageThreshold > 0
+      const shouldApplyMessageCountThreshold =
+        isAutoCompactEnabled() ||
+        hasExplicitMessageCountThreshold ||
+        hasLegacyMessageCountThreshold
+      const activeMessageLimit = shouldApplyMessageCountThreshold
+        ? resolveMaxActiveMessagesLimit(
+            configuredMessageThreshold === undefined && legacyMessageThreshold > 0
+              ? undefined
+              : normalizeMaxMessagesCompactionThreshold(configuredMessageThreshold),
+            process.env.OPENCLAUDE_MAX_ACTIVE_MESSAGES,
+          )
+        : getMaxActiveMessagesHardCap()
+      const tokenThreshold = getAutoCompactThreshold(
+        toolUseContext.options.mainLoopModel,
+      )
+      const shouldCompactForTokens =
+        isAutoCompactEnabled() && tokenCount > tokenThreshold
+      const shouldCompactForMessages = isAboveMaxActiveMessagesLimit(
+        allMessages.length,
+        activeMessageLimit,
+      )
+      if (shouldCompactForTokens || shouldCompactForMessages) {
         logForDebugging(
-          `[inProcessRunner] ${identity.agentId} compacting history (${tokenCount} tokens)`,
+          `[inProcessRunner] ${identity.agentId} compacting history (${tokenCount} tokens, ${allMessages.length} messages)`,
         )
         // Create an isolated copy of toolUseContext so that compaction
         // does not clear the main session's readFileState cache or
@@ -1131,9 +1269,12 @@ export async function runInProcessTeammate(
           true, // isAutoCompact
         )
         contextMessages = buildPostCompactMessages(compactedSummary)
-        // Reset microcompact state since full compact replaces all
-        // messages — old tool IDs are no longer relevant
-        resetMicrocompactState()
+        // Do NOT reset microcompact state here: cachedMCState lives at module
+        // scope and is shared with the main conversation. An in-process
+        // teammate compaction must not erase the main thread's pending/pinned
+        // cache edits — the main thread's next request would then resend
+        // tool results without the edits that removed them, changing the
+        // cached prefix. The teammate's compacted history is self-contained.
         // Reset content replacement state — compact replaces all messages
         // so old tool_use_ids are gone. Stale Map entries are harmless
         // (UUID keys never match) but accumulate memory over long runs.
@@ -1246,6 +1387,23 @@ export async function runInProcessTeammate(
               break
             }
 
+            if (
+              message.type === 'system' &&
+              'subtype' in message &&
+              message.subtype === 'compact_boundary'
+            ) {
+              allMessages.length = 0
+              // No cached-MC state reset: shared module state must survive a
+              // teammate's compact_boundary (see note at the compact site).
+              if (teammateReplacementState) {
+                teammateReplacementState = createContentReplacementState()
+              }
+              updateTaskState(
+                taskId,
+                task => ({ ...task, messages: [] }),
+                setAppState,
+              )
+            }
             iterationMessages.push(message)
             allMessages.push(message)
 

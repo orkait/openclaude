@@ -8,6 +8,7 @@ import goal from './commands/goal/index.js'
 import issue from './commands/issue/index.js'
 import feedback from './commands/feedback/index.js'
 import clear from './commands/clear/index.js'
+import clearContextWindow from './commands/clear-context-window/index.js'
 import color from './commands/color/index.js'
 import commit from './commands/commit.js'
 import commitMessage from './commands/commit-message/index.js'
@@ -19,12 +20,14 @@ import config from './commands/config/index.js'
 import { context, contextNonInteractive } from './commands/context/index.js'
 import cost from './commands/cost/index.js'
 import diff from './commands/diff/index.js'
+import diagnostics from './commands/diagnostics/index.js'
 import dream from './commands/dream/index.js'
 import ctx_viz from './commands/ctx_viz/index.js'
 import doctor from './commands/doctor/index.js'
 import onboardGithub from './commands/onboard-github/index.js'
 import knowledge from './commands/knowledge/index.js'
 import memory from './commands/memory/index.js'
+import repomap from './commands/repomap/index.js'
 import help from './commands/help/index.js'
 import ide from './commands/ide/index.js'
 import init from './commands/init.js'
@@ -38,6 +41,7 @@ import installSlackApp from './commands/install-slack-app/index.js'
 import breakCache from './commands/break-cache/index.js'
 import cacheProbe from './commands/cache-probe/index.js'
 import cacheStats from './commands/cacheStats/index.js'
+import cd from './commands/cd/index.js'
 import mcp from './commands/mcp/index.js'
 import mobile from './commands/mobile/index.js'
 import onboarding from './commands/onboarding/index.js'
@@ -51,11 +55,17 @@ import {
 } from './commands/request-size/index.js'
 import resume, { continueCommand } from './commands/resume/index.js'
 import review, { ultrareview } from './commands/review.js'
+import focus from './commands/focus/index.js'
+import scrollSpeed from './commands/scroll-speed/index.js'
+import search from './commands/search/index.js'
 import session from './commands/session/index.js'
+import sessions from './commands/sessions/index.js'
+import setContextWindow from './commands/set-context-window/index.js'
 import share from './commands/share/index.js'
 import skills from './commands/skills/index.js'
 import status from './commands/status/index.js'
 import tasks from './commands/tasks/index.js'
+import todos from './commands/todos/index.js'
 import teleport from './commands/teleport/index.js'
 /* eslint-disable @typescript-eslint/no-require-imports */
 const agentsPlatform =
@@ -70,6 +80,7 @@ import bughunterPerf from './commands/bughunter-perf/index.js'
 import terminalSetup from './commands/terminalSetup/index.js'
 import usage from './commands/usage/index.js'
 import theme from './commands/theme/index.js'
+import tui from './commands/tui/index.js'
 import logo from './commands/logo/index.js'
 import vim from './commands/vim/index.js'
 import { feature } from 'bun:bundle'
@@ -145,6 +156,7 @@ import agents from './commands/agents/index.js'
 import autoFix from './commands/auto-fix.js'
 import plugin from './commands/plugin/index.js'
 import reloadPlugins from './commands/reload-plugins/index.js'
+import reloadSkills from './commands/reload-skills/index.js'
 import rewind from './commands/rewind/index.js'
 import heapDump from './commands/heapdump/index.js'
 import mockLimits from './commands/mock-limits/index.js'
@@ -164,6 +176,7 @@ import chrome from './commands/chrome/index.js'
 import stickers from './commands/stickers/index.js'
 import advisor from './commands/advisor.js'
 import ads from './commands/ads.js'
+import smartroute from './commands/smartroute/index.js'
 import { logError } from './utils/log.js'
 import { toError } from './utils/errors.js'
 import { logForDebugging } from './utils/debug.js'
@@ -171,8 +184,14 @@ import {
   getSkillDirCommands,
   clearSkillCaches,
   getDynamicSkills,
+  getSiblingSkillScanGeneration,
 } from './skills/loadSkillsDir.js'
 import { getBundledSkills } from './skills/bundledSkills.js'
+import {
+  applySiblingSkillPrecedence,
+  filterShadowedSiblingSkills,
+  getSiblingSkillsHomeId,
+} from './skills/siblingSkillHomes.js'
 import {
   getOpenClaudeCommandDescriptionKey,
   localize,
@@ -275,6 +294,7 @@ const COMMANDS = memoize((): Command[] => [
   addDir,
   advisor,
   ads,
+  smartroute,
   agents,
   autoFix,
   branch,
@@ -284,8 +304,10 @@ const COMMANDS = memoize((): Command[] => [
   btw,
   cacheProbe,
   cacheStats,
+  cd,
   chrome,
   clear,
+  clearContextWindow,
   color,
   compact,
   commitMessage,
@@ -298,6 +320,7 @@ const COMMANDS = memoize((): Command[] => [
   cost,
   ctx_viz,
   diff,
+  diagnostics,
   dream,
   doctor,
   effort,
@@ -325,12 +348,19 @@ const COMMANDS = memoize((): Command[] => [
   pr_comments,
   releaseNotes,
   reloadPlugins,
+  reloadSkills,
   rename,
+  repomap,
   replay,
   requestSize,
   requestSizeNonInteractive,
   resume,
+  focus,
+  scrollSpeed,
+  search,
   session,
+  sessions,
+  setContextWindow,
   skills,
   stats,
   status,
@@ -338,6 +368,7 @@ const COMMANDS = memoize((): Command[] => [
   stickers,
   tag,
   theme,
+  tui,
   logo,
   feedback,
   goal,
@@ -375,6 +406,7 @@ const COMMANDS = memoize((): Command[] => [
   passes,
   ...(peersCmd ? [peersCmd] : []),
   tasks,
+  todos,
   ...(workflowsCmd ? [workflowsCmd] : []),
   ...(torch ? [torch] : []),
   ...(process.env.USER_TYPE === 'ant' && !process.env.IS_DEMO
@@ -499,15 +531,17 @@ const loadAllCommands = memoize(async (cwd: string): Promise<Command[]> => {
     getWorkflowCommands ? getWorkflowCommands(cwd) : Promise.resolve([]),
   ])
 
-  return [
-    ...bundledSkills,
-    ...builtinPluginSkills,
+  // Skill-dir commands sort first and lookup is first-match, so skills read
+  // from other agents' homes are moved last and dropped on any name collision.
+  return applySiblingSkillPrecedence([
     ...skillDirCommands,
     ...workflowCommands,
     ...pluginCommands,
     ...pluginSkills,
+    ...bundledSkills,
+    ...builtinPluginSkills,
     ...COMMANDS(),
-  ]
+  ])
 })
 
 /**
@@ -516,7 +550,14 @@ const loadAllCommands = memoize(async (cwd: string): Promise<Command[]> => {
  * auth changes (e.g. /login) take effect immediately.
  */
 export async function getCommands(cwd: string): Promise<Command[]> {
-  const allCommands = await loadAllCommands(cwd)
+  let allCommands: Command[]
+  let scanGeneration: number
+  do {
+    scanGeneration = getSiblingSkillScanGeneration()
+    allCommands = await loadAllCommands(cwd)
+    // Plugin/workflow loading can outlive a completed sibling scan. Reuse the
+    // current cache after invalidation so older refreshes return current skills.
+  } while (scanGeneration !== getSiblingSkillScanGeneration())
 
   // Get dynamic skills discovered during file operations
   const dynamicSkills = getDynamicSkills()
@@ -530,11 +571,21 @@ export async function getCommands(cwd: string): Promise<Command[]> {
     return baseCommands
   }
 
-  // Dedupe dynamic skills - only add if not already present
-  const baseCommandNames = new Set(baseCommands.map(c => c.name))
+  // Dedupe dynamic skills - only add if not already present. Sibling-home
+  // skills don't count: a dynamic OpenClaude skill outranks them.
+  const baseCommandNames = new Set(
+    baseCommands.filter(c => !getSiblingSkillsHomeId(c)).map(c => c.name),
+  )
+  // Registered owners reserve names even when unavailable or disabled. Apply
+  // this before either insertion branch loses those owners to availability.
+  const unshadowedSiblings = new Set(filterShadowedSiblingSkills(
+    dynamicSkills.filter(s => getSiblingSkillsHomeId(s)),
+    [...allCommands, ...dynamicSkills].filter(c => !getSiblingSkillsHomeId(c)),
+  ))
   const uniqueDynamicSkills = dynamicSkills.filter(
     s =>
       !baseCommandNames.has(s.name) &&
+      (!getSiblingSkillsHomeId(s) || unshadowedSiblings.has(s)) &&
       meetsAvailabilityRequirement(s) &&
       isCommandEnabled(s),
   )
@@ -548,14 +599,14 @@ export async function getCommands(cwd: string): Promise<Command[]> {
   const insertIndex = baseCommands.findIndex(c => builtInNames.has(c.name))
 
   if (insertIndex === -1) {
-    return [...baseCommands, ...uniqueDynamicSkills]
+    return applySiblingSkillPrecedence([...baseCommands, ...uniqueDynamicSkills])
   }
 
-  return [
+  return applySiblingSkillPrecedence([
     ...baseCommands.slice(0, insertIndex),
     ...uniqueDynamicSkills,
     ...baseCommands.slice(insertIndex),
-  ]
+  ])
 }
 
 /**

@@ -1,7 +1,6 @@
 import { feature } from 'bun:bundle'
 import { APIUserAbortError } from '@anthropic-ai/sdk'
 import type { z } from 'zod/v4'
-import { getFeatureValue_CACHED_MAY_BE_STALE } from '../../services/analytics/growthbook.js'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
@@ -12,8 +11,6 @@ import { count } from '../../utils/array.js'
 import {
   checkSemantics,
   nodeTypeId,
-  type ParseForSecurityResult,
-  parseForSecurityFromAst,
   type Redirect,
   type SimpleCommand,
 } from '../../utils/bash/ast.js'
@@ -23,7 +20,6 @@ import {
   getCommandSubcommandPrefix,
   splitCommand_DEPRECATED,
 } from '../../utils/bash/commands.js'
-import { parseCommandRaw } from '../../utils/bash/parser.js'
 import { tryParseShellCommand } from '../../utils/bash/shellQuote.js'
 import { getCwd } from '../../utils/cwd.js'
 import { logForDebugging } from '../../utils/debug.js'
@@ -65,12 +61,18 @@ import {
 } from '../../utils/permissions/shellRuleMatching.js'
 import { getPlatform } from '../../utils/platform.js'
 import { SandboxManager } from '../../utils/sandbox/sandbox-adapter.js'
-import { jsonStringify } from '../../utils/slowOperations.js'
 import { windowsPathToPosixPath } from '../../utils/windowsPaths.js'
 import { BashTool } from './BashTool.js'
+import {
+  analyzeBashCommand,
+  type BashCommandAnalysis,
+  type LegacyShellParseAnalysis,
+  logLegacyParserLimitationOnce,
+} from './bashCommandAnalysis.js'
 import { checkCommandOperatorPermissions } from './bashCommandHelpers.js'
 import {
   bashCommandIsSafeAsync_DEPRECATED,
+  checkBashCommitMessagePolicy,
   stripSafeHeredocSubstitutions,
 } from './bashSecurity.js'
 import { checkPermissionMode } from './modeValidation.js'
@@ -740,7 +742,7 @@ export function stripAllLeadingEnvVars(
   // the subscript, the env-var prefix would be stripped while the substitution
   // silently executed — bypassing deny rules that block the substituted command.
   const ENV_VAR_PATTERN =
-    /^([A-Za-z_][A-Za-z0-9_]*(?:\[[^\]$`{(]*\])?)\+?=(?:'[^'\n\r]*'|"(?:\\.|[^"$`\\\n\r])*"|\\.|[^ \t\n\r$`;|&()<>\\\\'"])*[ \t]+/
+    /^([A-Za-z_][A-Za-z0-9_]*(?:\[[^\]$`{(]*\])?)\+?=(?:'[^'\n\r]*'|"(?:\\.|[^"$`\\\n\r])*"|\\.|[^ \t\n\r$`;|&()<>\\'"])*[ \t]+/
 
   let stripped = command
   let previousStripped = ''
@@ -1035,6 +1037,7 @@ export const bashToolCheckPermission = (
   toolPermissionContext: ToolPermissionContext,
   compoundCommandHasCd?: boolean,
   astCommand?: SimpleCommand,
+  analysis?: BashCommandAnalysis,
 ): PermissionResult => {
   const command = input.command.trim()
 
@@ -1099,6 +1102,7 @@ export const bashToolCheckPermission = (
     compoundCommandHasCd,
     astCommand?.redirects,
     astCommand ? [astCommand] : undefined,
+    astCommand ? undefined : analysis,
   )
   if (pathResult.behavior !== 'passthrough') {
     return pathResult
@@ -1128,7 +1132,11 @@ export const bashToolCheckPermission = (
   }
 
   // 6. Check for mode-specific permission handling
-  const modeResult = checkPermissionMode(input, toolPermissionContext)
+  const modeResult = checkPermissionMode(
+    input,
+    toolPermissionContext,
+    analysis?.legacyParse,
+  )
   if (modeResult.behavior !== 'passthrough') {
     return modeResult
   }
@@ -1199,7 +1207,7 @@ export async function checkCommandAndSuggestRules(
   // validators (backslash-escaped operators, etc.) would only add FPs.
   if (
     !astParseSucceeded &&
-    !isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_COMMAND_INJECTION_CHECK)
+    !isEnvTruthy(process.env.OPENCLAUDE_DISABLE_COMMAND_INJECTION_CHECK)
   ) {
     const safetyResult = await bashCommandIsSafeAsync(input.command)
 
@@ -1463,6 +1471,57 @@ function checkSemanticsDeny(
 }
 
 /**
+ * Builds the deferred prompt-rule ask for bashToolHasPermission. A confident
+ * prompt-ask match produces the rule-driven ask; otherwise an unevaluated
+ * deny/ask rule produces the fail-closed ask. The caller defers this result
+ * until every literal deny check has run, so a literal deny still wins.
+ *
+ * pendingClassifierCheck is attached only when the deny side evaluated
+ * cleanly: an ask produced while a restrictive rule could not be evaluated
+ * must never be auto-approved by a prompt allow rule.
+ *
+ * Extracted to keep bashToolHasPermission under Bun's feature() DCE
+ * complexity threshold.
+ */
+function buildDeferredPromptRuleAsk(
+  command: string,
+  toolPermissionContext: ToolPermissionContext,
+  matchedDescription: string | undefined,
+  denyUnavailable: boolean,
+  suggestions: PermissionUpdate[] | undefined,
+): PermissionResult {
+  if (matchedDescription !== undefined) {
+    return {
+      behavior: 'ask',
+      message: createPermissionRequestMessage(BashTool.name),
+      decisionReason: {
+        type: 'other',
+        reason: `Required by Bash prompt rule: "${matchedDescription}"`,
+      },
+      suggestions,
+      ...(feature('BASH_CLASSIFIER') && !denyUnavailable
+        ? {
+            pendingClassifierCheck: buildPendingClassifierCheck(
+              command,
+              toolPermissionContext,
+            ),
+          }
+        : {}),
+    }
+  }
+  const decisionReason: PermissionDecisionReason = {
+    type: 'other' as const,
+    reason: 'A Bash prompt rule could not be evaluated; approval required',
+  }
+  return {
+    behavior: 'ask',
+    message: createPermissionRequestMessage(BashTool.name, decisionReason),
+    decisionReason,
+    suggestions,
+  }
+}
+
+/**
  * Builds the pending classifier check metadata if classifier is enabled and has allow descriptions.
  * Returns undefined if classifier is disabled, in auto mode, or no allow descriptions exist.
  */
@@ -1708,76 +1767,38 @@ export async function bashToolHasPermission(
 ): Promise<PermissionResult> {
   let appState = context.getAppState()
 
-  // 0. AST-based security parse. This replaces both tryParseShellCommand
-  // (the shell-quote pre-check) and the bashCommandIsSafe misparsing gate.
-  // tree-sitter produces either a clean SimpleCommand[] (quotes resolved,
-  // no hidden substitutions) or 'too-complex' — which is exactly the signal
-  // we need to decide whether splitCommand's output can be trusted.
-  //
-  // When tree-sitter WASM is unavailable OR the injection check is disabled
-  // via env var, we fall back to the old path (legacy gate at ~1370 runs).
-  const injectionCheckDisabled = isEnvTruthy(
-    process.env.CLAUDE_CODE_DISABLE_COMMAND_INJECTION_CHECK,
-  )
-  // GrowthBook killswitch for shadow mode — when off, skip the native parse
-  // entirely. Computed once; feature() must stay inline in the ternary below.
-  const shadowEnabled = feature('TREE_SITTER_BASH_SHADOW')
-    ? getFeatureValue_CACHED_MAY_BE_STALE('tengu_birch_trellis', true)
-    : false
-  // Parse once here; the resulting AST feeds both parseForSecurityFromAst
-  // and bashToolCheckCommandOperatorPermissions.
-  let astRoot = injectionCheckDisabled
-    ? null
-    : feature('TREE_SITTER_BASH_SHADOW') && !shadowEnabled
-      ? null
-      : await parseCommandRaw(input.command)
-  let astResult: ParseForSecurityResult = astRoot
-    ? parseForSecurityFromAst(input.command, astRoot)
-    : { kind: 'parse-unavailable' }
-  let astSubcommands: string[] | null = null
-  let astRedirects: Redirect[] | undefined
-  let astCommands: SimpleCommand[] | undefined
-  let shadowLegacySubs: string[] | undefined
-
-  // Shadow-test tree-sitter: record its verdict, then force parse-unavailable
-  // so the legacy path stays authoritative. parseCommand stays gated on
-  // TREE_SITTER_BASH (not SHADOW) so legacy internals remain pure regex.
-  // One event per bash call captures both divergence AND unavailability
-  // reasons; module-load failures are separately covered by the
-  // session-scoped tengu_tree_sitter_load event.
-  if (feature('TREE_SITTER_BASH_SHADOW')) {
-    const available = astResult.kind !== 'parse-unavailable'
-    let tooComplex = false
-    let semanticFail = false
-    let subsDiffer = false
-    if (available) {
-      tooComplex = astResult.kind === 'too-complex'
-      semanticFail =
-        astResult.kind === 'simple' && !checkSemantics(astResult.commands).ok
-      const tsSubs =
-        astResult.kind === 'simple'
-          ? astResult.commands.map(c => c.text)
-          : undefined
-      const legacySubs = splitCommand(input.command)
-      shadowLegacySubs = legacySubs
-      subsDiffer =
-        tsSubs !== undefined &&
-        (tsSubs.length !== legacySubs.length ||
-          tsSubs.some((s, i) => s !== legacySubs[i]))
+  const commitPolicyResult = checkBashCommitMessagePolicy(input.command)
+  if (commitPolicyResult) {
+    if (
+      commitPolicyResult.behavior !== 'ask' &&
+      commitPolicyResult.behavior !== 'deny'
+    ) {
+      return commitPolicyResult
     }
-    logEvent('tengu_tree_sitter_shadow', {
-      available,
-      astTooComplex: tooComplex,
-      astSemanticFail: semanticFail,
-      subsDiffer,
-      injectionCheckDisabled,
-      killswitchOff: !shadowEnabled,
-      cmdOverLength: input.command.length > 10000,
-    })
-    // Always force legacy — shadow mode is observational only.
-    astResult = { kind: 'parse-unavailable' }
-    astRoot = null
+    return {
+      ...commitPolicyResult,
+      message: createPermissionRequestMessage(
+        BashTool.name,
+        commitPolicyResult.decisionReason ?? {
+          type: 'other',
+          reason: 'Git commit policy violation',
+        },
+      ),
+    }
   }
+
+  // 0. Analyze command structure once for this permission check. The helper
+  // keeps AST parsing, shadow telemetry, and legacy shell-quote fallback state
+  // together so parser limitations are classified once per tool use.
+  const analysis = await analyzeBashCommand(input.command)
+  const {
+    astRoot,
+    astResult,
+    astSubcommands,
+    astRedirects,
+    astCommands,
+    shadowLegacySubs,
+  } = analysis
 
   if (astResult.kind === 'too-complex') {
     // Parse succeeded but found structure we can't statically analyze
@@ -1833,17 +1854,8 @@ export async function bashToolHasPermission(
         suggestions: [],
       }
     }
-    // Stash the tokenized subcommands for use below. Downstream code (rule
-    // matching, path extraction, cd detection) still operates on strings, so
-    // we pass the original source span for each SimpleCommand. Downstream
-    // processing (stripSafeWrappers, parseCommandArguments) re-tokenizes
-    // these spans — that re-tokenization has known bugs (stripCommentLines
-    // mishandles newlines inside quotes), but checkSemantics already caught
-    // any argv element containing a newline, so those bugs can't bite here.
-    // Migrating downstream to operate on argv directly is a later commit.
-    astSubcommands = astResult.commands.map(c => c.text)
-    astRedirects = astResult.commands.flatMap(c => c.redirects)
-    astCommands = astResult.commands
+    // AST-derived subcommands, redirects, and argv are provided by
+    // analyzeBashCommand and reused below.
   }
 
   // Legacy shell-quote pre-check. Only reached on 'parse-unavailable'
@@ -1853,8 +1865,14 @@ export async function bashToolHasPermission(
     logForDebugging(
       'bashToolHasPermission: tree-sitter unavailable, using legacy shell-quote path',
     )
-    const parseResult = tryParseShellCommand(input.command)
-    if (!parseResult.success) {
+    const parseResult = analysis.legacyParse
+    if (parseResult.kind === 'failed') {
+      logLegacyParserLimitationOnce(analysis)
+      const earlyExit = checkEarlyExitDeny(
+        input,
+        appState.toolPermissionContext,
+      )
+      if (earlyExit?.behavior === 'deny') return earlyExit
       const decisionReason = {
         type: 'other' as const,
         reason: `Command contains malformed syntax that cannot be parsed: ${parseResult.error}`,
@@ -1872,7 +1890,7 @@ export async function bashToolHasPermission(
   if (
     SandboxManager.isSandboxingEnabled() &&
     SandboxManager.isAutoAllowBashIfSandboxedEnabled() &&
-    shouldUseSandbox(input)
+    shouldUseSandbox(input, analysis)
   ) {
     const sandboxAutoAllowResult = checkSandboxAutoAllow(
       input,
@@ -1897,6 +1915,12 @@ export async function bashToolHasPermission(
   if (exactMatchResult.behavior === 'deny') {
     return exactMatchResult
   }
+
+  // Ask-producing prompt-rule outcomes (a confident prompt-ask match, or a
+  // deny/ask rule the classifier could not evaluate) defer their return until
+  // after the literal subcommand deny checks below: a literal deny must win
+  // over both. The deferred ask still applies before any literal allow rule.
+  let deferredAsk: PermissionResult | null = null
 
   // Check Bash prompt deny and ask rules in parallel (both use Haiku).
   // Deny takes precedence over ask, and both take precedence over allow rules.
@@ -1994,23 +2018,28 @@ export async function bashToolHasPermission(
             ? suggestionForPrefix(commandPrefixResult.commandPrefix)
             : suggestionForExactCommand(input.command)
         }
-        return {
-          behavior: 'ask',
-          message: createPermissionRequestMessage(BashTool.name),
-          decisionReason: {
-            type: 'other',
-            reason: `Required by Bash prompt rule: "${askResult.matchedDescription}"`,
-          },
+        deferredAsk = buildDeferredPromptRuleAsk(
+          input.command,
+          appState.toolPermissionContext,
+          askResult.matchedDescription,
+          denyResult?.unavailable === true,
           suggestions,
-          ...(feature('BASH_CLASSIFIER')
-            ? {
-                pendingClassifierCheck: buildPendingClassifierCheck(
-                  input.command,
-                  appState.toolPermissionContext,
-                ),
-              }
-            : {}),
-        }
+        )
+      }
+
+      // A deny/ask prompt rule the classifier could not evaluate (provider
+      // error, malformed verdict, disabled mid-check) must not fall through
+      // to literal allow rules - fail toward prompting the user. The ask is
+      // deferred so the literal subcommand deny checks below still run; a
+      // confident prompt-ask match set above still outranks this fallback.
+      if (denyResult?.unavailable || askResult?.unavailable) {
+        deferredAsk ??= buildDeferredPromptRuleAsk(
+          input.command,
+          appState.toolPermissionContext,
+          undefined,
+          true,
+          suggestionForExactCommand(input.command),
+        )
       }
     }
   }
@@ -2053,7 +2082,9 @@ export async function bashToolHasPermission(
         safetyResult.behavior !== 'passthrough' &&
         safetyResult.behavior !== 'allow'
       ) {
-        // Attach pending classifier check - may auto-approve before user responds
+        // Attach pending classifier check - may auto-approve before user
+        // responds. Not while a prompt-rule ask is deferred: an unevaluated
+        // deny rule must not be auto-approved.
         appState = context.getAppState()
         return {
           behavior: 'ask',
@@ -2069,7 +2100,7 @@ export async function bashToolHasPermission(
               safetyResult.message ??
               'Command contains patterns that require approval',
           },
-          ...(feature('BASH_CLASSIFIER')
+          ...(feature('BASH_CLASSIFIER') && deferredAsk === null
             ? {
                 pendingClassifierCheck: buildPendingClassifierCheck(
                   input.command,
@@ -2091,9 +2122,10 @@ export async function bashToolHasPermission(
         input,
         getCwd(),
         appState.toolPermissionContext,
-        commandHasAnyCd(input.command),
+        commandHasAnyCd(input.command, analysis.legacyParse),
         astRedirects,
         astCommands,
+        analysis,
       )
       if (pathResult.behavior !== 'passthrough') {
         return pathResult
@@ -2102,11 +2134,12 @@ export async function bashToolHasPermission(
 
     // When pipe segments return 'ask' (individual segments not allowed by rules),
     // attach pending classifier check - may auto-approve before user responds.
+    // Not while a prompt-rule ask is deferred, for the same reason as above.
     if (commandOperatorResult.behavior === 'ask') {
       appState = context.getAppState()
       return {
         ...commandOperatorResult,
-        ...(feature('BASH_CLASSIFIER')
+        ...(feature('BASH_CLASSIFIER') && deferredAsk === null
           ? {
               pendingClassifierCheck: buildPendingClassifierCheck(
                 input.command,
@@ -2117,7 +2150,11 @@ export async function bashToolHasPermission(
       }
     }
 
-    return commandOperatorResult
+    // A deny still returns here; an allow yields to the deferred prompt-rule
+    // ask so the literal subcommand deny checks below can run first.
+    if (commandOperatorResult.behavior !== 'allow' || deferredAsk === null) {
+      return commandOperatorResult
+    }
   }
 
   // SECURITY: Legacy misparsing gate. Only runs when the tree-sitter module
@@ -2129,7 +2166,7 @@ export async function bashToolHasPermission(
   // same question: "can splitCommand be trusted on this input?"
   if (
     astSubcommands === null &&
-    !isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_COMMAND_INJECTION_CHECK)
+    !isEnvTruthy(process.env.OPENCLAUDE_DISABLE_COMMAND_INJECTION_CHECK)
   ) {
     const originalCommandSafetyResult = await bashCommandIsSafeAsync(
       input.command,
@@ -2151,16 +2188,19 @@ export async function bashToolHasPermission(
           remainderResult.isBashSecurityCheckForMisparsing)
       ) {
         // Allow if the exact command has an explicit allow permission — the user
-        // made a conscious choice to permit this specific command.
+        // made a conscious choice to permit this specific command. A deferred
+        // prompt-rule ask still outranks this allow.
         appState = context.getAppState()
         const exactMatchResult = bashToolCheckExactMatchPermission(
           input,
           appState.toolPermissionContext,
         )
-        if (exactMatchResult.behavior === 'allow') {
+        if (exactMatchResult.behavior === 'allow' && deferredAsk === null) {
           return exactMatchResult
         }
-        // Attach pending classifier check - may auto-approve before user responds
+        // Attach pending classifier check - may auto-approve before user
+        // responds. Not while a prompt-rule ask is deferred: an unevaluated
+        // deny rule must not be auto-approved.
         const decisionReason: PermissionDecisionReason = {
           type: 'other' as const,
           reason: originalCommandSafetyResult.message,
@@ -2173,7 +2213,7 @@ export async function bashToolHasPermission(
           ),
           decisionReason,
           suggestions: [], // Don't suggest saving a potentially dangerous command
-          ...(feature('BASH_CLASSIFIER')
+          ...(feature('BASH_CLASSIFIER') && deferredAsk === null
             ? {
                 pendingClassifierCheck: buildPendingClassifierCheck(
                   input.command,
@@ -2200,6 +2240,29 @@ export async function bashToolHasPermission(
     cwd,
     cwdMingw,
   )
+
+  for (const subcommand of subcommands) {
+    const subcommandCommitPolicyResult =
+      checkBashCommitMessagePolicy(subcommand)
+    if (subcommandCommitPolicyResult) {
+      if (
+        subcommandCommitPolicyResult.behavior !== 'ask' &&
+        subcommandCommitPolicyResult.behavior !== 'deny'
+      ) {
+        return subcommandCommitPolicyResult
+      }
+      return {
+        ...subcommandCommitPolicyResult,
+        message: createPermissionRequestMessage(
+          BashTool.name,
+          subcommandCommitPolicyResult.decisionReason ?? {
+            type: 'other',
+            reason: 'Git commit policy violation',
+          },
+        ),
+      }
+    }
+  }
 
   // CC-643: Cap subcommand fanout. Only the legacy splitCommand path can
   // explode — the AST path returns a bounded list (astSubcommands !== null)
@@ -2287,6 +2350,7 @@ export async function bashToolHasPermission(
       appState.toolPermissionContext,
       compoundCommandHasCd,
       astCommandsByIdx[i],
+      subcommands.length === 1 ? analysis : undefined,
     ),
   )
 
@@ -2325,9 +2389,19 @@ export async function bashToolHasPermission(
     compoundCommandHasCd,
     astRedirects,
     astCommands,
+    analysis,
   )
   if (pathResult.behavior === 'deny') {
     return pathResult
+  }
+
+  // A deferred prompt-rule ask waited for every deny-eligible check above
+  // (operator results, commit policy, literal subcommand deny rules, path
+  // constraint denies). It applies before the literal ask/allow handling
+  // below, and carries no pendingClassifierCheck when the prompt rule could
+  // not be evaluated.
+  if (deferredAsk !== null) {
+    return deferredAsk
   }
 
   const askSubresult = subcommandPermissionDecisions.find(
@@ -2388,7 +2462,7 @@ export async function bashToolHasPermission(
   let hasPossibleCommandInjection = false
   if (
     astSubcommands === null &&
-    !isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_COMMAND_INJECTION_CHECK)
+    !isEnvTruthy(process.env.OPENCLAUDE_DISABLE_COMMAND_INJECTION_CHECK)
   ) {
     // CC-643: Batch divergence telemetry into a single logEvent. The per-sub
     // logEvent was the hot-path syscall driver (each call → /proc/self/stat
@@ -2659,7 +2733,14 @@ export function isNormalizedCdCommand(command: string): boolean {
  * Checks if a compound command contains any cd command,
  * using normalized detection that handles env var prefixes and shell quotes.
  */
-export function commandHasAnyCd(command: string): boolean {
+export function commandHasAnyCd(
+  command: string,
+  legacyParse?: LegacyShellParseAnalysis,
+): boolean {
+  if (legacyParse?.kind === 'failed') {
+    return true
+  }
+
   return splitCommand(command).some(subcmd =>
     isNormalizedCdCommand(subcmd.trim()),
   )

@@ -10,7 +10,10 @@ import type { NotebookCell, NotebookContent } from '../../types/notebook.js'
 import { getCwd } from '../../utils/cwd.js'
 import { isENOENT } from '../../utils/errors.js'
 import { getFileModificationTime, writeTextContent } from '../../utils/file.js'
-import { readFileSyncWithMetadata } from '../../utils/fileRead.js'
+import {
+  LOSSY_REWRITE_ERROR,
+  readFileSyncForRewrite,
+} from '../../utils/fileRead.js'
 import { safeParseJSON } from '../../utils/json.js'
 import { lazySchema } from '../../utils/lazySchema.js'
 import { parseCellId } from '../../utils/notebook.js'
@@ -238,7 +241,7 @@ export const NotebookEditTool = buildTool({
 
     let content: string
     try {
-      content = readFileSyncWithMetadata(fullPath).content
+      content = readFileSyncForRewrite(fullPath).content
     } catch (e) {
       if (isENOENT(e)) {
         return {
@@ -246,6 +249,9 @@ export const NotebookEditTool = buildTool({
           message: 'Notebook file does not exist.',
           errorCode: 1,
         }
+      }
+      if (e instanceof Error && e.message === LOSSY_REWRITE_ERROR) {
+        return { result: false, message: e.message, errorCode: 11 }
       }
       throw e
     }
@@ -317,12 +323,12 @@ export const NotebookEditTool = buildTool({
     }
 
     try {
-      // readFileSyncWithMetadata gives content + encoding + line endings in
+      // readFileSyncForRewrite gives content + encoding + line endings in
       // one safeResolvePath + readFileSync pass, replacing the previous
       // detectFileEncoding + readFile + detectLineEndings chain (each of
       // which redid safeResolvePath and/or a 4KB readSync).
       const { content, encoding, lineEndings } =
-        readFileSyncWithMetadata(fullPath)
+        readFileSyncForRewrite(fullPath)
       // Must use non-memoized jsonParse here: safeParseJSON caches by content
       // string and returns a shared object reference, but we mutate the
       // notebook in place below (cells.splice, targetCell.source = ...).
@@ -417,13 +423,19 @@ export const NotebookEditTool = buildTool({
         // Find the specified cell
         const targetCell = notebook.cells[cellIndex]! // validateInput ensures cell_number is in bounds
         targetCell.source = new_source
+        if (cell_type) {
+          targetCell.cell_type = cell_type
+        }
+        // The notebook format requires these fields on code cells and rejects
+        // them on others, and allows attachments only on the others.
         if (targetCell.cell_type === 'code') {
           // Reset execution count and clear outputs since cell was modified
           targetCell.execution_count = null
           targetCell.outputs = []
-        }
-        if (cell_type && cell_type !== targetCell.cell_type) {
-          targetCell.cell_type = cell_type
+          delete targetCell.attachments
+        } else {
+          delete targetCell.execution_count
+          delete targetCell.outputs
         }
       }
       // Write back to file
@@ -445,7 +457,11 @@ export const NotebookEditTool = buildTool({
         cell_type: cell_type ?? 'code',
         language,
         edit_mode: edit_mode ?? 'replace',
-        cell_id: new_cell_id || undefined,
+        // Notebooks older than nbformat 4.5 have no cell ids: name the cell by
+        // its position, as Read does.
+        cell_id:
+          new_cell_id ??
+          (edit_mode === 'insert' ? `cell-${cellIndex}` : cell_id),
         error: '',
         notebook_path: fullPath,
         original_file: content,

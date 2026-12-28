@@ -194,17 +194,41 @@ export const MAX_MESSAGES_COMPACTION_THRESHOLDS = [
   '500',
   '1000',
 ] as const
+// Presets offered by /config. A hand-edited safe integer string of at least
+// the smallest preset (e.g. '350') is also a valid persisted threshold. Lower
+// values are rejected: compaction keeps a boundary, a summary and recent
+// turns, so a tiny limit would block every request after compaction succeeds.
+const MIN_CUSTOM_MAX_MESSAGES_COMPACTION_THRESHOLD = 100
 export type MaxMessagesCompactionThreshold =
-  (typeof MAX_MESSAGES_COMPACTION_THRESHOLDS)[number]
+  | (typeof MAX_MESSAGES_COMPACTION_THRESHOLDS)[number]
+  | `${number}`
+
+export function isValidMaxMessagesCompactionThreshold(
+  value: unknown,
+): value is MaxMessagesCompactionThreshold {
+  if (typeof value !== 'string') {
+    return false
+  }
+  if (
+    MAX_MESSAGES_COMPACTION_THRESHOLDS.includes(
+      value as (typeof MAX_MESSAGES_COMPACTION_THRESHOLDS)[number],
+    )
+  ) {
+    return true
+  }
+  return (
+    /^[1-9]\d*$/.test(value) &&
+    Number.isSafeInteger(Number(value)) &&
+    Number(value) >= MIN_CUSTOM_MAX_MESSAGES_COMPACTION_THRESHOLD
+  )
+}
 
 export function normalizeMaxMessagesCompactionThreshold(
   value: unknown,
 ): MaxMessagesCompactionThreshold {
-  return MAX_MESSAGES_COMPACTION_THRESHOLDS.includes(
-    value as MaxMessagesCompactionThreshold,
-  )
+  return isValidMaxMessagesCompactionThreshold(value)
     ? (value as MaxMessagesCompactionThreshold)
-    : 'off'
+    : '200'
 }
 
 export type OutputStyle = string
@@ -221,6 +245,7 @@ export type ProviderProfile = {
   model: string
   apiKey?: string
   apiFormat?: OpenAICompatibleApiFormat
+  azureStyle?: boolean
   authHeader?: string
   authScheme?: OpenAICompatibleAuthScheme
   authHeaderValue?: string
@@ -230,6 +255,20 @@ export type ProviderProfile = {
    * Applied to OpenAI-compatible providers when resolving runtime limits.
    */
   maxContextLength?: number
+  /**
+   * Optional per-profile compaction model. When set, conversation compaction
+   * for this provider uses this model instead of the global `compactModel`
+   * (falling back to the main loop model). Lets a profile route compaction to
+   * a model its endpoint actually serves — e.g. a local endpoint that only
+   * serves one model, or a gateway whose compactor differs from its chat
+   * models — instead of sending a main-loop model the endpoint rejects.
+   */
+  compactModel?: string
+}
+
+export type UpdateCheckResult = {
+  checkedAt: number
+  latestVersion: string | null
 }
 
 export type GlobalConfig = {
@@ -254,6 +293,9 @@ export type GlobalConfig = {
   lastReleaseNotesSeen?: string
   // Timestamp when changelog was last fetched (content stored in ~/.claude/cache/changelog.md)
   changelogLastFetched?: number
+  // Last once-a-day registry check behind the "update available" notice, kept
+  // per channel so projects on different channels don't evict each other
+  lastUpdateChecks?: Partial<Record<ReleaseChannel, UpdateCheckResult>>
   // @deprecated - Migrated to ~/.claude/cache/changelog.md. Keep for migration support.
   cachedChangelog?: string
   mcpServers?: Record<string, McpServerConfig>
@@ -275,6 +317,7 @@ export type GlobalConfig = {
   }
   primaryApiKey?: string // Primary API key for the user when no environment variable is set, set via oauth (TODO: rename)
   hasAcknowledgedCostThreshold?: boolean
+  hasAcknowledgedCodeMode?: boolean
   hasSeenUndercoverAutoNotice?: boolean // internal-only: whether the one-time auto-undercover explainer has been shown
   hasSeenUltraplanTerms?: boolean // internal-only: whether the one-time CCR terms notice has been shown in the ultraplan launch dialog
   hasResetAutoModeOptInForDefaultOffer?: boolean // internal-only: one-shot migration guard, re-prompts churned auto-mode users
@@ -284,8 +327,18 @@ export type GlobalConfig = {
   bypassPermissionsModeAccepted?: boolean
   hasUsedBackslashReturn?: boolean
   autoCompactEnabled: boolean // Controls whether auto-compact is enabled
+  idleCompaction: boolean // Compact the session automatically after a long idle period (default: on)
   contextCollapseEnabled: boolean // Opt-in: collapse old transcript spans into summaries (lossy; off by default)
-  toolHistoryCompressionEnabled: boolean // Compress old tool_result content for small-context providers
+  cachedMicrocompactEnabled: boolean // Opt-in: delete old tool results via cache-editing beta without busting the prompt cache (off by default)
+  toolHistoryCompressionEnabled: boolean // Compress old tool_result content (shim providers; Anthropic-native only while prompt caching is inactive)
+  compactTailTurns?: number // Recent messages preserved verbatim by auto-compact's relevance pruning (default: 3)
+  /**
+   * Per-prompt local interactive REPL turn cap (default: 50).
+   * Overridden by CLI `--max-turns` and OPENCLAUDE_MAX_TURNS / CLAUDE_CODE_MAX_TURNS.
+   */
+  replMaxTurns?: number
+  /** Foreground QueryGuard inactivity timeout in milliseconds (default: 5 minutes). */
+  queryIdleTimeoutMs?: number
   showTurnDuration: boolean // Controls whether to show turn duration message (e.g., "Cooked for 1m 6s")
   // Controls whether to show per-query cache hit/miss stats at the end of each turn.
   // 'off'     — no display
@@ -317,7 +370,7 @@ export type GlobalConfig = {
   autoInstallIdeExtension?: boolean // Whether to automatically install IDE extensions when running from within an IDE
 
   // IDE dialogs
-  hasIdeOnboardingBeenShown?: Record<string, boolean> // Map of terminal name to whether IDE onboarding has been shown
+  hasIdeOnboardingBeenShown?: Record<string, boolean>
   ideHintShownCount?: number // Number of times the /ide command hint has been shown
   hasIdeAutoConnectDialogBeenShown?: boolean // Whether the auto-connect IDE dialog has been shown
 
@@ -335,6 +388,8 @@ export type GlobalConfig = {
   // /buddy companion soul — bones regenerated from userId on read. See src/buddy/.
   companion?: import('../buddy/types.js').StoredCompanion
   companionMuted?: boolean
+  /** false = never draw the companion as a terminal image (/buddy images off) */
+  companionImages?: boolean
 
   // Feedback survey tracking
   feedbackSurveyState?: {
@@ -538,10 +593,18 @@ export type GlobalConfig = {
   // Fullscreen in-app text selection behavior
   copyOnSelect?: boolean // Auto-copy to clipboard on mouse-up (undefined → true; lets cmd+c "work" via no-op)
 
-  // Flicker-free fullscreen mode (equivalent to CLAUDE_CODE_NO_FLICKER=1 env var).
+  // Flicker-free fullscreen mode (equivalent to OPENCLAUDE_NO_FLICKER=1 env var).
   // When true, enables alt-screen + virtualized scroll for all users.
   // Env var still takes precedence: =0 always off, =1 always on.
   flickerFreeMode?: boolean
+
+  // Focus view: in fullscreen, show only the latest prompt, a tool summary and
+  // the final response. Toggled by /focus or /config. undefined reads as off.
+  focusView?: boolean
+
+  // Mouse wheel scroll speed multiplier (rows per wheel event, baseline 1).
+  // Set via /scroll-speed. OPENCLAUDE_SCROLL_SPEED env var takes precedence.
+  scrollSpeed?: number
 
   // GitHub repo path mapping for teleport directory switching
   // Key: "owner/repo" (lowercase), Value: array of absolute paths where repo is cloned
@@ -681,14 +744,28 @@ export type GlobalConfig = {
   logoColor?: string
 
   // Message-count-based compaction threshold. Set via /config.
-  // 'off' = disabled (default). Otherwise, one of '100', '200', '500', '1000'.
+  // 'off' = disabled. Otherwise, a preset ('100', '200', '500', '1000') or a
+  // hand-edited safe integer string of at least 100, bounded by the
+  // active-message hard cap when that cap is enabled.
   // When enabled, triggers forced compaction if the message count exceeds the
   // chosen threshold, regardless of token usage.
   maxMessagesCompactionThreshold?: MaxMessagesCompactionThreshold
 
+  // Token-percent auto-compaction trigger. Set via /config. An integer from
+  // 1 through 99: auto-compact at that percentage of effective context, or at
+  // the normal threshold if that is earlier. Takes precedence over
+  // OPENCLAUDE_AUTOCOMPACT_PCT_OVERRIDE; unset (or invalid) defers to that
+  // environment variable and then to the normal threshold.
+  autoCompactTokenPercent?: number
+
   // Use a different (e.g. cheaper/faster) model for compaction.
   // Defaults to mainLoopModel when unset.
   compactModel?: string
+
+  // Global MCP server disabled list. When a project has no disabledMcpServers
+  // configured, this list is used as the fallback so MCP state is consistent
+  // across all projects.
+  disabledMcpServers?: string[]
 }
 
 /**
@@ -706,7 +783,9 @@ function createDefaultGlobalConfig(): GlobalConfig {
     verbose: false,
     editorMode: 'normal',
     autoCompactEnabled: true,
+    idleCompaction: true,
     contextCollapseEnabled: false,
+    cachedMicrocompactEnabled: false,
     toolHistoryCompressionEnabled: true,
     showTurnDuration: true,
     showCacheStats: 'compact',
@@ -741,8 +820,9 @@ function createDefaultGlobalConfig(): GlobalConfig {
     openaiAdditionalModelOptionsCacheByProfile: {},
     knowledgeGraphEnabled: true,
     // Omitted by default so callers can distinguish "unset" from an explicit
-    // persisted "off"; normalizeMaxMessagesCompactionThreshold keeps the
-    // effective default disabled.
+    // persisted "off"; normalizeMaxMessagesCompactionThreshold resolves an
+    // unset value to the effective default of '200' (message-count compaction
+    // enabled at 200 messages) to bound per-turn latency growth (issue #1949).
   }
   return config
 }
@@ -761,7 +841,12 @@ export const GLOBAL_CONFIG_KEYS = [
   'editorMode',
   'hasUsedBackslashReturn',
   'autoCompactEnabled',
+  'idleCompaction',
+  'compactTailTurns',
+  'replMaxTurns',
+  'queryIdleTimeoutMs',
   'contextCollapseEnabled',
+  'cachedMicrocompactEnabled',
   'toolHistoryCompressionEnabled',
   'showTurnDuration',
   'showCacheStats',
@@ -789,6 +874,8 @@ export const GLOBAL_CONFIG_KEYS = [
   'copyFullResponse',
   'copyOnSelect',
   'flickerFreeMode',
+  'focusView',
+  'scrollSpeed',
   'permissionExplainerEnabled',
   'prStatusFooterEnabled',
   'defaultStatusLineEnabled',
@@ -797,7 +884,9 @@ export const GLOBAL_CONFIG_KEYS = [
   'knowledgeGraphEnabled',
   'logoColor',
   'maxMessagesCompactionThreshold',
+  'autoCompactTokenPercent',
   'compactModel',
+  'disabledMcpServers',
 ] as const
 
 export type GlobalConfigKey = (typeof GLOBAL_CONFIG_KEYS)[number]
@@ -895,6 +984,12 @@ export function isPathTrusted(dir: string): boolean {
   }
 }
 
+/** Persisted trust for a selected workspace, including its canonical Git project. */
+export function isWorkspaceTrusted(directory: string): boolean {
+  return getCurrentProjectConfig(directory).hasTrustDialogAccepted === true ||
+    isPathTrusted(directory)
+}
+
 // We have to put this test code here because Jest doesn't support mocking ES modules :O
 // Use function accessors backed by `var` so cyclic test-only module graphs
 // never trip TDZ while config.ts is still evaluating.
@@ -944,6 +1039,17 @@ function wouldLoseAuthState(fresh: {
     cached.hasCompletedOnboarding === true &&
     fresh.hasCompletedOnboarding !== true
   return lostOauth || lostOnboarding
+}
+
+export function hasAcknowledgedCodeMode(): boolean {
+  return getGlobalConfig().hasAcknowledgedCodeMode === true
+}
+
+export function markCodeModeAcknowledged(): void {
+  saveGlobalConfig(current => ({
+    ...current,
+    hasAcknowledgedCodeMode: true,
+  }))
 }
 
 export function saveGlobalConfig(
@@ -1153,9 +1259,12 @@ registerCleanup(async () => {
  */
 function migrateConfigFields(config: GlobalConfig): GlobalConfig {
   const { maxMessagesCompactionThreshold, ...restConfig } = config
+  const hasValidMaxMessagesCompactionThreshold =
+    maxMessagesCompactionThreshold !== undefined &&
+    isValidMaxMessagesCompactionThreshold(maxMessagesCompactionThreshold)
   const normalizedConfig = {
     ...restConfig,
-    ...(maxMessagesCompactionThreshold === undefined
+    ...(!hasValidMaxMessagesCompactionThreshold
       ? {}
       : {
           maxMessagesCompactionThreshold:
@@ -1530,12 +1639,29 @@ function saveConfigWithLock<A extends object>(
         Number.isNaN(mostRecentTimestamp) ||
         Date.now() - mostRecentTimestamp >= MIN_BACKUP_INTERVAL_MS
 
-      if (shouldCreateBackup) {
+      // Whether the live config currently parses. If it is corrupt — e.g. after
+      // getConfig recovered from a backup in memory but the healthy config has
+      // not been written back yet (#1807) — we must neither rotate the bad
+      // content into the backup set nor prune the existing backups: an older
+      // healthy snapshot may be the only recovery source, and runMigrations()
+      // calls saveGlobalConfig() during startup before the repaired config is
+      // durably on disk.
+      let currentConfigParses = false
+      try {
+        jsonParse(stripBOM(fs.readFileSync(file, { encoding: 'utf-8' })))
+        currentConfigParses = true
+      } catch {
+        currentConfigParses = false
+      }
+
+      if (shouldCreateBackup && currentConfigParses) {
         const backupPath = join(backupDir, `${fileBase}.backup.${Date.now()}`)
         fs.copyFileSync(file, backupPath)
       }
 
-      // Clean up old backups, keeping only the 5 most recent
+      // Clean up old backups, keeping only the 5 most recent — but never while
+      // the live config is corrupt (selectBackupsToPrune returns [] then, so a
+      // healthy older backup is not unlinked before recovery is durable).
       const MAX_BACKUPS = 5
       // Re-read if we just created one; otherwise reuse the list
       const backupsForCleanup = shouldCreateBackup
@@ -1546,7 +1672,11 @@ function saveConfigWithLock<A extends object>(
             .reverse()
         : existingBackups
 
-      for (const oldBackup of backupsForCleanup.slice(MAX_BACKUPS)) {
+      for (const oldBackup of selectBackupsToPrune(
+        backupsForCleanup,
+        MAX_BACKUPS,
+        currentConfigParses,
+      )) {
         try {
           fs.unlinkSync(join(backupDir, oldBackup))
         } catch {
@@ -1598,17 +1728,22 @@ export function enableConfigs(): void {
   // Any reads to configuration before this flag is set show an console warning
   // to prevent us from adding config reading during module initialization
   configReadingAllowed = true
-  // We only check the global config because currently all the configs share a file
-  getConfig(
-    getGlobalClaudeFile(),
-    createDefaultGlobalConfig,
-    true /* throw on invalid */,
-  )
+  // We only check the global config because currently all the configs share a
+  // file. This warms the recovery path (recover from a healthy backup, or
+  // preserve the corrupt file and start from defaults) without throwing, so a
+  // corrupt global config self-heals instead of crashing startup (#1807).
+  getConfig(getGlobalClaudeFile(), createDefaultGlobalConfig)
 
   logForDiagnosticsNoPII('info', 'enable_configs_completed', {
     duration_ms: Date.now() - startTime,
   })
 }
+
+// Basename of the current global config, plus the pre-rename legacy basename
+// its backups may still be filed under (#1807). Compared by basename so backup
+// recovery works against an injected virtual path in tests.
+const GLOBAL_CONFIG_BASENAME = '.openclaude.json'
+const LEGACY_GLOBAL_CONFIG_BASENAME = '.claude.json'
 
 /**
  * Returns the directory where config backup files are stored.
@@ -1624,59 +1759,150 @@ function getConfigBackupDir(): string {
  * (next to the config file) for backwards compatibility.
  * Returns the full path to the most recent backup, or null if none exist.
  */
-function findMostRecentBackup(file: string): string | null {
+/**
+ * All backup paths for `file`, newest first. The dedicated backup directory
+ * takes precedence over the legacy location next to the config file; within
+ * each location, entries are ordered by descending timestamp (the numeric
+ * suffix after `.backup.` sorts lexicographically). The timestampless legacy
+ * `<file>.backup` is tried last.
+ */
+function listBackupsNewestFirst(file: string): string[] {
   const fs = getFsImplementation()
-  const fileBase = basename(file)
-  const backupDir = getConfigBackupDir()
+  // The global config was renamed `.claude.json` -> `.openclaude.json`. #1807's
+  // reported scenario is that repeated corrupt writes poisoned every
+  // `.openclaude.json.backup.*` snapshot and the only clean sources left were
+  // the pre-rename `.claude.json.backup.*` files sitting in the same backup
+  // dir. Recover the global config from that legacy basename too, otherwise the
+  // recovery still fails for exactly the case the issue calls out.
+  const fileBases = [basename(file)]
+  if (basename(file) === GLOBAL_CONFIG_BASENAME) {
+    fileBases.push(LEGACY_GLOBAL_CONFIG_BASENAME)
+  }
+  const isTimestampedBackupOf = (name: string): boolean =>
+    fileBases.some(base => name.startsWith(`${base}.backup.`))
+  // Order by the numeric timestamp after `.backup.` so the current and legacy
+  // basenames interleave by recency instead of grouping by filename (a plain
+  // lexicographic sort would put every `.claude.json.*` before every
+  // `.openclaude.json.*` regardless of when each was written).
+  const backupTimestamp = (name: string): number => {
+    const suffix = name.split('.backup.').pop()
+    const parsed = suffix ? Number(suffix) : NaN
+    return Number.isFinite(parsed) ? parsed : -1
+  }
+  const paths: string[] = []
 
-  // Check the new backup directory first
-  try {
-    const backups = fs
-      .readdirStringSync(backupDir)
-      .filter(f => f.startsWith(`${fileBase}.backup.`))
-      .sort()
-
-    const mostRecent = backups.at(-1) // Timestamps sort lexicographically
-    if (mostRecent) {
-      return join(backupDir, mostRecent)
+  const collect = (dir: string): void => {
+    try {
+      const backups = fs
+        .readdirStringSync(dir)
+        .filter(isTimestampedBackupOf)
+        .sort((a, b) => backupTimestamp(b) - backupTimestamp(a))
+      for (const name of backups) {
+        paths.push(join(dir, name))
+      }
+    } catch {
+      // Directory doesn't exist yet.
     }
-  } catch {
-    // Backup dir doesn't exist yet
   }
 
-  // Fall back to legacy location (next to the config file)
-  const fileDir = dirname(file)
+  // Check the new backup directory first, then the legacy location next to
+  // the config file.
+  collect(getConfigBackupDir())
+  collect(dirname(file))
 
-  try {
-    const backups = fs
-      .readdirStringSync(fileDir)
-      .filter(f => f.startsWith(`${fileBase}.backup.`))
-      .sort()
-
-    const mostRecent = backups.at(-1) // Timestamps sort lexicographically
-    if (mostRecent) {
-      return join(fileDir, mostRecent)
-    }
-
-    // Check for legacy backup file (no timestamp)
-    const legacyBackup = `${file}.backup`
+  // Legacy timestampless backups (`<basename>.backup`), tried last.
+  for (const base of fileBases) {
+    const legacyBackup = join(dirname(file), `${base}.backup`)
     try {
       fs.statSync(legacyBackup)
-      return legacyBackup
+      paths.push(legacyBackup)
     } catch {
-      // Legacy backup doesn't exist
+      // Legacy backup doesn't exist.
     }
-  } catch {
-    // Ignore errors reading directory
   }
 
-  return null
+  return paths
+}
+
+function findMostRecentBackup(file: string): string | null {
+  return listBackupsNewestFirst(file)[0] ?? null
+}
+
+/**
+ * Attempt to recover a config whose live file is present but corrupt by
+ * reading the most recent healthy backup and parsing it. Backups in
+ * ~/.claude/backups are written from previously-valid configs, so this lets a
+ * one-off bad write be undone instead of silently discarding the user's
+ * settings. Returns the merged config when a backup exists and parses, or
+ * undefined when there is no usable backup (#1807).
+ *
+ * Exported for unit testing: `getConfig` is module-private and short-circuits
+ * to the in-memory config under NODE_ENV=test, so the recovery path is covered
+ * directly against an injected filesystem.
+ */
+/**
+ * Given the current backup filenames and whether the live config parses,
+ * returns the backups to unlink so only the newest `maxBackups` remain.
+ *
+ * Returns `[]` when the live config is corrupt: pruning then could delete the
+ * last healthy backup before the recovered config has been durably rewritten,
+ * which is exactly the #1807 data-loss window (runMigrations() saves during
+ * startup before recovery lands on disk). Exported for unit testing.
+ */
+export function selectBackupsToPrune(
+  backupNames: string[],
+  maxBackups: number,
+  liveConfigParses: boolean,
+): string[] {
+  if (!liveConfigParses) {
+    return []
+  }
+  return [...backupNames]
+    .sort()
+    .reverse()
+    .slice(maxBackups)
+}
+
+export function recoverConfigFromBackup<A>(
+  file: string,
+  createDefault: () => A,
+): A | undefined {
+  const fs = getFsImplementation()
+
+  // The newest backup can itself be corrupt (the #1807 scenario tends to
+  // write several bad snapshots in a row), so try each backup from newest to
+  // oldest and recover from the first one that still parses.
+  for (const backupPath of listBackupsNewestFirst(file)) {
+    try {
+      const backupContent = fs.readFileSync(backupPath, { encoding: 'utf-8' })
+      const parsedBackup = jsonParse(stripBOM(backupContent))
+      // A backup can parse as valid JSON yet not be a config object (`null`,
+      // an array, a bare string/number). Spreading such a value would either
+      // return bare defaults or splice index/char keys into the result and
+      // then stop, discarding the older healthy snapshots we still have. Skip
+      // it and keep looking so recovery falls through to a usable backup.
+      if (
+        typeof parsedBackup !== 'object' ||
+        parsedBackup === null ||
+        Array.isArray(parsedBackup)
+      ) {
+        continue
+      }
+      return {
+        ...createDefault(),
+        ...parsedBackup,
+      }
+    } catch {
+      // This backup is missing or itself corrupt — try the next oldest.
+    }
+  }
+
+  return undefined
 }
 
 function getConfig<A>(
   file: string,
   createDefault: () => A,
-  throwOnInvalid?: boolean,
 ): A {
   // Log a warning if config is accessed before it's allowed
   if (!configReadingAllowed && process.env.NODE_ENV !== 'test') {
@@ -1717,10 +1943,27 @@ function getConfig<A>(
       return createDefault()
     }
 
-    // Re-throw ConfigParseError if throwOnInvalid is true
-    if (error instanceof ConfigParseError && throwOnInvalid) {
-      throw error
+    // A present-but-corrupt config previously reset to defaults (or crashed the
+    // startup validation path), discarding the user's settings even though
+    // healthy backups exist in ~/.claude/backups. Recover the most recent
+    // backup that still parses before doing anything destructive, so a one-off
+    // bad write no longer wipes config or crashes startup (#1807).
+    if (error instanceof ConfigParseError) {
+      const recovered = recoverConfigFromBackup<A>(file, createDefault)
+      if (recovered) {
+        process.stderr.write(
+          `\nClaude configuration file at ${file} was corrupted and has been ` +
+            `recovered from the most recent healthy backup.\n\n`,
+        )
+        return recovered
+      }
     }
+
+    // A present-but-corrupt config used to re-throw here for the startup
+    // validation path (enableConfigs), locking users out on every launch when
+    // recovery found no usable backup. #1807 requires self-healing instead:
+    // once recovery is exhausted, fall through to preserve the corrupt file
+    // aside and start from defaults rather than crashing.
 
     // Log config parse errors so users know what happened
     if (error instanceof ConfigParseError) {
@@ -1839,27 +2082,19 @@ function getConfig<A>(
   }
 }
 
-// Memoized function to get the project path for config lookup
-export const getProjectPathForConfig = memoize((): string => {
-  const originalCwd = getOriginalCwd()
-  const gitRoot = findCanonicalGitRoot(originalCwd)
+function projectConfigKey(cwd: string): string {
+  return normalizePathForConfigKey(findCanonicalGitRoot(cwd) ?? resolve(cwd))
+}
 
-  if (gitRoot) {
-    // Normalize for consistent JSON keys (forward slashes on all platforms)
-    // This ensures paths like C:\Users\... and C:/Users/... map to the same key
-    return normalizePathForConfigKey(gitRoot)
-  }
+// The CLI keeps the same project identity even when its working directory changes.
+export const getProjectPathForConfig = memoize(() => projectConfigKey(getOriginalCwd()))
 
-  // Not in a git repo
-  return normalizePathForConfigKey(resolve(originalCwd))
-})
-
-export function getCurrentProjectConfig(): ProjectConfig {
-  if (process.env.NODE_ENV === 'test') {
+export function getCurrentProjectConfig(cwd?: string): ProjectConfig {
+  if (process.env.NODE_ENV === 'test' && cwd === undefined) {
     return getTestProjectConfigForTesting()
   }
 
-  const absolutePath = getProjectPathForConfig()
+  const absolutePath = cwd === undefined ? getProjectPathForConfig() : projectConfigKey(cwd)
   const config = getGlobalConfig()
 
   if (!config.projects) {
@@ -1878,11 +2113,14 @@ export function getCurrentProjectConfig(): ProjectConfig {
 }
 
 export function saveCurrentProjectConfig(
-  updater: (currentConfig: ProjectConfig) => ProjectConfig,
+  updater: (
+    currentConfig: ProjectConfig,
+    globalConfig: Readonly<GlobalConfig>,
+  ) => ProjectConfig,
 ): void {
   if (process.env.NODE_ENV === 'test') {
     const current = getTestProjectConfigForTesting()
-    const config = updater(current)
+    const config = updater(current, getTestGlobalConfigForTesting())
     // Skip if no changes (same reference returned)
     if (config === current) {
       return
@@ -1900,7 +2138,7 @@ export function saveCurrentProjectConfig(
       current => {
         const currentProjectConfig =
           current.projects?.[absolutePath] ?? DEFAULT_PROJECT_CONFIG
-        const newProjectConfig = updater(currentProjectConfig)
+        const newProjectConfig = updater(currentProjectConfig, current)
         // Skip if no changes (same reference returned)
         if (newProjectConfig === currentProjectConfig) {
           return current
@@ -1936,7 +2174,7 @@ export function saveCurrentProjectConfig(
     }
     const currentProjectConfig =
       config.projects?.[absolutePath] ?? DEFAULT_PROJECT_CONFIG
-    const newProjectConfig = updater(currentProjectConfig)
+    const newProjectConfig = updater(currentProjectConfig, config)
     // Skip if no changes (same reference returned)
     if (newProjectConfig === currentProjectConfig) {
       return
@@ -1992,6 +2230,19 @@ export function getAutoUpdaterDisabledReason(): AutoUpdaterDisabledReason | null
   if (process.env.NODE_ENV === 'development') {
     return { type: 'development' }
   }
+  return getAutoUpdaterOptOutReason()
+}
+
+/**
+ * Why the user turned updates off, ignoring whether this is a development
+ * build. Published builds are compiled with NODE_ENV=development, so
+ * getAutoUpdaterDisabledReason() reports 'development' for them and hides the
+ * user's own choice.
+ */
+export function getAutoUpdaterOptOutReason(): Exclude<
+  AutoUpdaterDisabledReason,
+  { type: 'development' }
+> | null {
   if (isEnvTruthy(process.env.DISABLE_AUTOUPDATER)) {
     return { type: 'env', envVar: 'DISABLE_AUTOUPDATER' }
   }
@@ -2055,7 +2306,7 @@ export function getMemoryPath(memoryType: MemoryType): string {
 }
 
 export function getManagedClaudeRulesDir(): string {
-  return join(getManagedFilePath(), '.claude', 'rules')
+  return join(getManagedFilePath(), '.openclaude', 'rules')
 }
 
 export function getUserClaudeRulesDir(): string {

@@ -6,8 +6,9 @@
  */
 
 import type { ContentBlockParam } from '@anthropic-ai/sdk/resources/index.mjs'
-import { randomUUID } from 'crypto'
+import { randomUUID, type UUID } from 'crypto'
 import { dirname } from 'path'
+import { canonicalizeEnvEntries } from '../../utils/envRebrand.js'
 import { QueryEngine } from '../../QueryEngine.js'
 import {
   getDefaultAppState,
@@ -18,8 +19,9 @@ import {
   getEmptyToolPermissionContext,
   type ToolPermissionContext,
 } from '../../Tool.js'
-import { getTools } from '../../tools.js'
+import { assembleToolPool, getTools } from '../../tools.js'
 import { createFileStateCacheWithSizeLimit } from '../../utils/fileStateCache.js'
+import { requestSdkRootAbort } from './interruption.js'
 import { init } from '../init.js'
 import {
   resolveSessionFilePath,
@@ -32,10 +34,17 @@ import {
   switchSession,
   regenerateSessionId,
   getSessionId,
-  runWithSdkContext,
+  bindSdkContextToAsyncGenerator,
+  runOutsideSdkContext,
 } from '../../bootstrap/state.js'
+import type { HookCallback, HookCallbackMatcher } from '../../types/hooks.js'
+import type { HookEvent } from '../agentSdkTypes.js'
+import { isHookEvent } from '../../types/hooks.js'
 import type { SessionId } from '../../types/ids.js'
-import { getAgentDefinitionsWithOverrides } from '../../tools/AgentTool/loadAgentsDir.js'
+import {
+  getAgentDefinitionsWithOverrides,
+  type AgentDefinitionsResult,
+} from '../../tools/AgentTool/loadAgentsDir.js'
 import type {
   RewindFilesResult,
   McpServerStatus,
@@ -49,9 +58,14 @@ import {
 } from '../../utils/fileHistory.js'
 import type { MCPServerConnection } from '../../services/mcp/types.js'
 import {
+  noteMcpClientInstalled,
+  releaseInstalledMcpClient,
+  releaseMcpClientSetupReservation,
+} from '../../services/mcp/client.js'
+import {
+  SDK_TOOL_POOL_OPTIONS,
   acquireEnvMutex,
   releaseEnvMutex,
-  mapMessageToSDK,
   type SDKMessage,
   type SDKUserMessage,
   type SDKPermissionTimeoutMessage,
@@ -71,8 +85,10 @@ import {
   type PermissionTarget,
 } from './permissions.js'
 import {
+  CodeModeTranscriptCompatibilityError,
+  enforceSdkCodeModeTranscriptCompatibility,
   listSessions,
-  forkSession,
+  forkSessionForQuery,
 } from './sessions.js'
 import {
   parseJsonlEntries as parseJsonlLines,
@@ -81,6 +97,11 @@ import {
   buildConversationChain,
   stripExtraFields,
 } from './transcript.js'
+import {
+  buildSdkUserAgents,
+  mergeSdkUserAgents,
+  type SdkAgentDefinitionInput,
+} from './agentDefinitions.js'
 
 // ============================================================================
 // QueryOptions type
@@ -150,14 +171,7 @@ export type QueryOptions = {
     | { type: 'preset'; preset: string; append?: string }
     | { type: 'custom'; content: string }
   /** Agent definitions to register with the query engine. */
-  agents?: Record<string, {
-    description: string
-    prompt: string
-    tools?: string[]
-    disallowedTools?: string[]
-    model?: string
-    maxTurns?: number
-  }>
+  agents?: Record<string, SdkAgentDefinitionInput>
   /** Setting sources to load. */
   settingSources?: string[]
   /** When true, yields stream_event messages for token-by-token streaming. */
@@ -243,10 +257,12 @@ async function loadAndInjectSessionMessages(
   let entries: JsonlEntry[]
   let preservedSegment: { headUuid: string; tailUuid: string; anchorUuid: string } | null = null
   let boundaryIndex = -1
+  let preBoundaryEndOffset = 0
 
   const { size: fileSize } = await stat(resolved.filePath)
   if (fileSize > SKIP_PRECOMPACT_THRESHOLD) {
     const scan = await readTranscriptForLoad(resolved.filePath, fileSize)
+    preBoundaryEndOffset = scan.boundaryStartOffset
     entries = parseJsonlLines(scan.postBoundaryBuf.toString('utf8'))
     // For large files, scan.hasPreservedSegment indicates preserved content exists
     // but we need to find the actual segment metadata in the post-boundary entries
@@ -259,6 +275,13 @@ async function loadAndInjectSessionMessages(
     preservedSegment = boundary.preservedSegment
     boundaryIndex = boundary.index
   }
+
+  await enforceSdkCodeModeTranscriptCompatibility({
+    filePath: resolved.filePath,
+    entries,
+    sessionId,
+    preBoundaryEndOffset,
+  })
 
   // Step 2: Index ALL non-sidechain entries by UUID (user, assistant, system, etc.)
   // This matches CLI's loadTranscriptFile() which indexes the full transcript chain.
@@ -371,6 +394,8 @@ async function loadAndInjectSessionMessages(
 
 class QueryImpl implements Query {
   private _engine: QueryEngine | null = null
+  /** Set when close() runs: a connect still in flight must not install. */
+  private closed = false
   /** Track whether engine was injected at construction (test/mock) vs created fresh. */
   private _engineWasInjected: boolean
   private get engine(): QueryEngine {
@@ -395,9 +420,11 @@ class QueryImpl implements Query {
   private resumeSessionAt?: string
   private userAgents?: QueryOptions['agents']
   private mcpServers?: Record<string, unknown>
+  private sdkMcpTools: Parameters<typeof assembleToolPool>[1] = []
   private permissionContext: ToolPermissionContext
   private timeoutQueue: SDKPermissionTimeoutMessage[] = []
   private agentFailureQueue: SDKAgentLoadFailureMessage[] = []
+  private hookCallbacks: Partial<Record<HookEvent, HookCallbackMatcher[]>> = {}
 
   constructor(
     engine: QueryEngine | null,
@@ -413,6 +440,7 @@ class QueryImpl implements Query {
     userAgents?: QueryOptions['agents'],
     mcpServers?: Record<string, unknown>,
     permissionContext: ToolPermissionContext = getEmptyToolPermissionContext(),
+    hooks?: QueryOptions['hooks'],
   ) {
     this._engineWasInjected = engine !== null
     if (engine) this._engine = engine
@@ -429,6 +457,28 @@ class QueryImpl implements Query {
     this.userAgents = userAgents
     this.mcpServers = mcpServers
     this.permissionContext = permissionContext
+    // Keep SDK callbacks on this query, never in the process-global registry.
+    for (const [event, matchers] of Object.entries(hooks ?? {})) {
+      if (!isHookEvent(event) || !Array.isArray(matchers)) continue
+      const callbackMatchers: HookCallbackMatcher[] = []
+      for (const matcher of matchers) {
+        if (!matcher || typeof matcher !== 'object' || !('hooks' in matcher)) continue
+        if (!Array.isArray(matcher.hooks)) continue
+        if ('matcher' in matcher && matcher.matcher !== undefined && typeof matcher.matcher !== 'string') continue
+        const callbacks = matcher.hooks.filter(
+          (hook): hook is HookCallback['callback'] => typeof hook === 'function',
+        )
+        if (callbacks.length === 0) continue
+        callbackMatchers.push({
+          matcher: 'matcher' in matcher && typeof matcher.matcher === 'string' ? matcher.matcher : '',
+          hooks: callbacks.map(callback => ({
+            type: 'callback',
+            callback: async (...args) => callback(...args),
+          })),
+        })
+      }
+      if (callbackMatchers.length > 0) this.hookCallbacks[event] = callbackMatchers
+    }
   }
 
   /** The session ID for this query. Available immediately after query() returns. */
@@ -504,11 +554,14 @@ class QueryImpl implements Query {
       sessionProjectDir: null as string | null, // Resolved below after session resolution
       cwd: this.cwd,
       originalCwd: this.cwd,
+      projectRoot: this.cwd,
+      registeredHooks: this.hookCallbacks,
     }
 
     const self = this
-    const inner = runWithSdkContext(sdkContext, () => {
-      return (async function* (): AsyncGenerator<SDKMessage> {
+    const inner = bindSdkContextToAsyncGenerator(
+      sdkContext,
+      (async function* (): AsyncGenerator<SDKMessage> {
         // Fast exit: if interrupt()/close() was called before iteration
         // started, skip init entirely — avoids auth/network side-effects.
         if (self.abortController.signal.aborted) return
@@ -516,69 +569,63 @@ class QueryImpl implements Query {
         // Skip init for mock/host-injected engines; they are self-contained.
         const engineWasOverridden = self._engineWasInjected
         if (!engineWasOverridden) {
-          await init()
+          await runOutsideSdkContext(init)
         }
 
         // Load agent definitions BEFORE creating engine context
-        let agentDefs: { activeAgents: any[]; allAgents: any[] } = { activeAgents: [], allAgents: [] }
-          try {
-            agentDefs = await getAgentDefinitionsWithOverrides(self.cwd)
-          } catch (err) {
-            // Agent loading failed — continue without agents but emit failure event
-            const errorMessage = err instanceof Error ? err.message : String(err)
-            console.warn('SDK: agent definitions loading failed:', errorMessage)
+        let agentDefs: AgentDefinitionsResult = { activeAgents: [], allAgents: [] }
+        const reportDefinitionFailure = (errorMessage: string) => {
+          self.pushAgentFailure({
+            type: 'agent_load_failure',
+            stage: 'definitions',
+            error_message: errorMessage,
+          })
+        }
+        try {
+          agentDefs = await getAgentDefinitionsWithOverrides(self.cwd)
+          for (const failedFile of agentDefs.failedFiles ?? []) {
+            reportDefinitionFailure(
+              `Failed to load agent definition '${failedFile.path}': ${failedFile.error}`,
+            )
+          }
+        } catch (err) {
+          // Agent loading failed — continue without agents but emit failure event
+          const errorMessage = err instanceof Error ? err.message : String(err)
+          console.warn('SDK: agent definitions loading failed:', errorMessage)
+          reportDefinitionFailure(errorMessage)
+        }
+
+        // Inject agents into the engine
+        const userAgents = buildSdkUserAgents(
+          self.userAgents,
+          (name, errorMessage) => {
             self.pushAgentFailure({
               type: 'agent_load_failure',
-              stage: 'definitions',
-              error_message: errorMessage,
+              stage: 'injection',
+              error_message: `Invalid SDK agent '${name}': ${errorMessage}`,
             })
-          }
+          },
+        )
+        const mergedAgentDefs = mergeSdkUserAgents(agentDefs, userAgents)
 
-          // Update AppState with agents
-          self.appStateStore.setState(prev => ({
-            ...prev,
-            agentDefinitions: agentDefs,
-          }))
-
-          // Inject agents into the engine
-          if (self.userAgents && Object.keys(self.userAgents).length > 0) {
-            const userAgents: Array<{
-              agentType: string
-              whenToUse: string
-              getSystemPrompt: () => string
-              tools?: string[]
-              disallowedTools?: string[]
-              model?: string
-              maxTurns?: number
-            }> = Object.entries(self.userAgents).map(([name, def]) => ({
-              agentType: name,
-              whenToUse: def.description ?? name,
-              getSystemPrompt: () => def.prompt ?? '',
-              ...(def.tools ? { tools: def.tools } : {}),
-              ...(def.disallowedTools ? { disallowedTools: def.disallowedTools } : {}),
-              ...(def.model ? { model: def.model } : {}),
-              ...(def.maxTurns ? { maxTurns: def.maxTurns } : {}),
-            }))
-            agentDefs.activeAgents.push(...userAgents)
-          }
-          if (agentDefs.activeAgents.length > 0) {
-            try {
-              self.engine.injectAgents(agentDefs.activeAgents)
-            } catch (err) {
-              // Agent injection failed — continue without agents but emit failure event
-              const errorMessage = err instanceof Error ? err.message : String(err)
-              console.warn('SDK: agent injection failed:', errorMessage)
-              self.pushAgentFailure({
-                type: 'agent_load_failure',
-                stage: 'injection',
-                error_message: errorMessage,
-              })
-            }
-          }
-
+        let envMutexAcquired = false
+        let acceptingCredentialWork = true
+        const credentialWork = new Set<Promise<unknown>>()
+        // Only auth continuations belonging to this query may borrow its
+        // environment. Once the query leaves, they use their captured scope.
+        const runInQueryEnv = <T,>(work: () => Promise<T>): Promise<T> | undefined => {
+          if (!envMutexAcquired || !acceptingCredentialWork) return undefined
+          const pending = Promise.resolve().then(work)
+          credentialWork.add(pending)
+          const release = () => { credentialWork.delete(pending) }
+          void pending.then(release, release)
+          return pending
+        }
+        try {
           // Apply env overrides AFTER init() with full-duration mutex (SEC-1)
           if (hasEnvOverrides) {
             await acquireEnvMutex()
+            envMutexAcquired = true
             self.envSnapshot = {}
             for (const key of Object.keys(self.envOverrides!)) {
               self.envSnapshot[key] = process.env[key]
@@ -592,104 +639,168 @@ class QueryImpl implements Query {
             }
           }
 
-          try {
-            // Connect MCP servers if provided
-            if (self.mcpServers && Object.keys(self.mcpServers).length > 0) {
-              try {
-                const { clients: mcpClients, tools: mcpTools } = await connectSdkMcpServers(self.mcpServers)
+          // Connect MCP servers if provided
+          if (self.mcpServers && Object.keys(self.mcpServers).length > 0) {
+            try {
+              const { clients: mcpClients, tools: mcpTools } = await connectSdkMcpServers(self.mcpServers, () => runInQueryEnv, self.abortController.signal, self)
+              if (self.closed || self.abortController.signal.aborted) {
+                // Mirror v2.ts connectMcpServersOnce: the query closed
+                // — or the host aborted it — while this connect was in
+                // flight, so the clients it received will never be
+                // installed — their setup reservations go here, since
+                // close() only reaches installed clients (jatmn #2493
+                // review 5965105241, CodeRabbit #2493 review 5964014825).
+                // A host abort does not set closed (only close() does),
+                // so without the signal check the aborted query would
+                // install the clients and submit the string prompt below
+                // (CodeRabbit #2493 review 5967851717).
+                for (const client of mcpClients) {
+                  if (client.type === 'connected') {
+                    releaseMcpClientSetupReservation(client, self)
+                  }
+                }
+                // Stop here: on close() the engine is already cleared,
+                // so reaching submitMessage below would reject instead of
+                // ending the iteration; on a host abort the engine is
+                // still live, so reaching it would run the turn the host
+                // cancelled. The finally still restores the environment
+                // (CodeRabbit #2493 review 5966435933).
+                return
+              } else {
+                self.sdkMcpTools = mcpTools
                 if (mcpClients.length > 0) {
                   self.engine.setMcpClients(mcpClients)
-                }
-                if (mcpTools.length > 0) {
-                  const allTools = [...getTools(self.permissionContext)]  // Mutable copy
-                  for (const mcpTool of mcpTools) {
-                    if (!allTools.some(t => t.name === mcpTool.name)) {
-                      allTools.push(mcpTool)
+                  for (const client of mcpClients) {
+                    if (client.type === 'connected') {
+                      noteMcpClientInstalled(client, self)
                     }
                   }
-                  self.engine.updateTools(allTools)
                 }
-              } catch (err) {
-                // MCP connection failed — continue without MCP tools
-                console.warn('SDK: MCP server connection failed:', err instanceof Error ? err.message : String(err))
+                if (mcpTools.length > 0) {
+                  self.engine.updateTools(assembleToolPool(self.permissionContext, mcpTools, SDK_TOOL_POOL_OPTIONS))
+                }
               }
+            } catch (err) {
+              // MCP connection failed — continue without MCP tools
+              console.warn('SDK: MCP server connection failed:', err instanceof Error ? err.message : String(err))
             }
+          }
 
-            // Handle continue/fork/resume session resolution
-            let effectiveSessionId: string | undefined = self._sessionId
-            let resolvedTranscriptDir: string | null = null
+          // Handle continue/fork/resume session resolution
+          let effectiveSessionId: string | undefined = self._sessionId
+          let resolvedTranscriptDir: string | null = null
 
-            if (self.continueSession && !self._sessionIdExplicitlyProvided) {
-              const sessions = await listSessions({ dir: self.cwd, limit: 1 })
-              if (sessions.length > 0) {
-                effectiveSessionId = sessions[0].sessionId
-                const result = await loadAndInjectSessionMessages(effectiveSessionId, self.cwd, self.engine, self.resumeSessionAt)
-                if (result.loaded) {
-                  resolvedTranscriptDir = result.transcriptDir
-                } else {
-                  effectiveSessionId = undefined
-                }
-              } else {
-                // No existing sessions — keep the constructor-created UUID for fresh query
-                effectiveSessionId = self._sessionId
-              }
-            } else if (self.shouldFork && self._sessionId) {
-              try {
-                const forkResult = await forkSession(self._sessionId, { dir: self.cwd })
-                effectiveSessionId = forkResult.sessionId
-                const result = await loadAndInjectSessionMessages(effectiveSessionId, self.cwd, self.engine, self.resumeSessionAt)
-                if (result.loaded) {
-                  resolvedTranscriptDir = result.transcriptDir
-                } else {
-                  effectiveSessionId = undefined
-                }
-              } catch {
-                effectiveSessionId = undefined
-              }
-            } else if (self._sessionId) {
-              const result = await loadAndInjectSessionMessages(self._sessionId, self.cwd, self.engine, self.resumeSessionAt)
+          if (self.continueSession && !self._sessionIdExplicitlyProvided) {
+            const sessions = await listSessions({ dir: self.cwd, limit: 1 })
+            if (sessions.length > 0) {
+              effectiveSessionId = sessions[0].sessionId
+              const result = await loadAndInjectSessionMessages(effectiveSessionId, self.cwd, self.engine, self.resumeSessionAt)
               if (result.loaded) {
                 resolvedTranscriptDir = result.transcriptDir
               } else {
-                // Session file not found — preserve constructor UUID for fresh session
-                effectiveSessionId = self._sessionId
+                effectiveSessionId = undefined
               }
+            } else {
+              // No existing sessions — keep the constructor-created UUID for fresh query
+              effectiveSessionId = self._sessionId
             }
-
-            // Switch session for transcript writes using the resolved transcript dir
-            if (!effectiveSessionId) {
-              regenerateSessionId()
-              effectiveSessionId = getSessionId()
+          } else if (self.shouldFork && self._sessionId) {
+            try {
+              const forkResult = await forkSessionForQuery(self._sessionId, {
+                dir: self.cwd,
+                ...(self.resumeSessionAt
+                  ? { upToMessageId: self.resumeSessionAt }
+                  : {}),
+              })
+              effectiveSessionId = forkResult.sessionId
+              const result = await loadAndInjectSessionMessages(effectiveSessionId, self.cwd, self.engine)
+              if (result.loaded) {
+                resolvedTranscriptDir = result.transcriptDir
+              } else {
+                effectiveSessionId = undefined
+              }
+            } catch (error) {
+              if (error instanceof CodeModeTranscriptCompatibilityError) throw error
+              effectiveSessionId = undefined
             }
-            switchSession(effectiveSessionId as SessionId, resolvedTranscriptDir)
+          } else if (self._sessionId) {
+            const result = await loadAndInjectSessionMessages(self._sessionId, self.cwd, self.engine, self.resumeSessionAt)
+            if (result.loaded) {
+              resolvedTranscriptDir = result.transcriptDir
+            } else {
+              // Session file not found — preserve constructor UUID for fresh session
+              effectiveSessionId = self._sessionId
+            }
+          }
 
-            // Sync resolved sessionId and transcript dir back to authoritative fields
-            self._sessionId = effectiveSessionId
-            sdkContext.sessionId = effectiveSessionId as SessionId
-            sdkContext.sessionProjectDir = resolvedTranscriptDir
+          // Inject agents after resume validation, using the direct SDK pool.
+          if (mergedAgentDefs.activeAgents.length > 0) {
+            self.appStateStore.setState(prev => ({
+              ...prev,
+              agentDefinitions: mergedAgentDefs,
+            }))
+            try {
+              self.engine.injectAgents(mergedAgentDefs.activeAgents)
+            } catch (err) {
+              // Agent injection failed, so continue without agents but emit a failure event
+              const errorMessage = err instanceof Error ? err.message : String(err)
+              console.warn('SDK: agent injection failed:', errorMessage)
+              self.appStateStore.setState(prev => ({
+                ...prev,
+                agentDefinitions: { activeAgents: [], allAgents: [] },
+              }))
+              self.pushAgentFailure({
+                type: 'agent_load_failure',
+                stage: 'injection',
+                error_message: errorMessage,
+              })
+            }
+          } else {
+            self.appStateStore.setState(prev => ({
+              ...prev,
+              agentDefinitions: mergedAgentDefs,
+            }))
+          }
 
-            // Submit to engine
-            if (typeof self.prompt === 'string') {
-              for await (const engineMsg of self.engine.submitMessage(self.prompt)) {
+          // Switch session for transcript writes using the resolved transcript dir
+          if (!effectiveSessionId) {
+            regenerateSessionId()
+            effectiveSessionId = getSessionId()
+          }
+          switchSession(effectiveSessionId as SessionId, resolvedTranscriptDir)
+
+          // Sync resolved sessionId and transcript dir back to authoritative fields
+          self._sessionId = effectiveSessionId
+          sdkContext.sessionId = effectiveSessionId as SessionId
+          sdkContext.sessionProjectDir = resolvedTranscriptDir
+          yield* self.drainAgentFailureQueue()
+
+          // Submit to engine
+          if (typeof self.prompt === 'string') {
+            for await (const engineMsg of self.engine.submitMessage(self.prompt)) {
+              yield engineMsg
+              yield* self.drainTimeoutQueue()
+              yield* self.drainAgentFailureQueue()
+            }
+          } else {
+            for await (const userMessage of self.prompt) {
+              if (self.abortController.signal.aborted) break
+              const content = extractPromptFromUserMessage(userMessage)
+              for await (const engineMsg of self.engine.submitMessage(content, { uuid: userMessage.uuid })) {
                 yield engineMsg
                 yield* self.drainTimeoutQueue()
                 yield* self.drainAgentFailureQueue()
               }
-            } else {
-              for await (const userMessage of self.prompt) {
-                if (self.abortController.signal.aborted) break
-                const content = extractPromptFromUserMessage(userMessage)
-                for await (const engineMsg of self.engine.submitMessage(content, { uuid: userMessage.uuid })) {
-                  yield engineMsg
-                  yield* self.drainTimeoutQueue()
-                  yield* self.drainAgentFailureQueue()
-                }
-              }
             }
-            // Final drain for timeout/failure messages that fired on the last engine yield
-            yield* self.drainTimeoutQueue()
-            yield* self.drainAgentFailureQueue()
+          }
+          // Final drain for timeout/failure messages that fired on the last engine yield
+          yield* self.drainTimeoutQueue()
+          yield* self.drainAgentFailureQueue()
           } finally {
+            // Stop lending before waiting: later continuations take the mutex
+            // normally. An exchange already using our env must finish first.
+            acceptingCredentialWork = false
+            await Promise.allSettled(credentialWork)
             // Clean up timeout and agent failure queues
             self.timeoutQueue.length = 0
             self.agentFailureQueue.length = 0
@@ -705,14 +816,18 @@ class QueryImpl implements Query {
               }
               self.envSnapshot = undefined
             }
-            if (hasEnvOverrides) {
+            if (envMutexAcquired) {
               releaseEnvMutex()
             }
           }
-      })()
-    })
+      })(),
+    )
 
-    yield* inner
+    try {
+      yield* inner
+    } finally {
+      this.clearHookCallbacks()
+    }
   }
 
   async setModel(model: string): Promise<void> {
@@ -740,19 +855,39 @@ class QueryImpl implements Query {
       toolPermissionContext: newPermissionContext,
     }))
     // Refresh the engine's tool list to reflect new permissions
-    const updatedTools = getTools(newPermissionContext)
+    const updatedTools = assembleToolPool(newPermissionContext, this.sdkMcpTools, SDK_TOOL_POOL_OPTIONS)
     this.engine.updateTools(updatedTools)
   }
 
+  private clearHookCallbacks(): void {
+    // Mutate the context's shared object so detached async work sees cleanup too.
+    for (const event of Object.keys(this.hookCallbacks)) {
+      delete this.hookCallbacks[event as HookEvent]
+    }
+  }
+
   close(): void {
-    this.interrupt()
-    this.abortController.abort()
-    // Disconnect MCP clients to prevent resource leaks
+    this.closed = true
+    this.clearHookCallbacks()
+    const wrapperController = this.abortController
+    this.interruptWithSource('sdk_close')
+    requestSdkRootAbort(wrapperController, 'sdk_close', 'sdk_query')
+    // Disconnect MCP clients to prevent resource leaks: one
+    // ownership-aware release per installed client — a client another
+    // session still has installed stays open, and the last owner's
+    // release evicts that generation before closing it, so a caller
+    // joining afterwards cannot receive a client that is closing
+    // (CodeRabbit #2493 review 5961865068).
     const mcpClients = this._engine?.getMcpClients?.() ?? []
     for (const client of mcpClients) {
-      if (client.type === 'connected' && client.cleanup) {
+      if (client.type === 'connected' && typeof client.cleanup === 'function') {
         // Fire-and-forget cleanup — close() is synchronous
-        void client.cleanup().catch(err => {
+        void releaseInstalledMcpClient(
+          client.name,
+          client.config,
+          client,
+          this,
+        ).catch(err => {
           console.warn('SDK: MCP client cleanup error:', err instanceof Error ? err.message : String(err))
         })
       }
@@ -762,11 +897,17 @@ class QueryImpl implements Query {
   }
 
   interrupt(): void {
+    this.interruptWithSource('sdk_interrupt')
+  }
+
+  private interruptWithSource(source: string): void {
     if (this._engine) {
-      this._engine.interrupt()
+      this._engine.interrupt(source)
+    } else {
+      requestSdkRootAbort(this.abortController, source, 'sdk_query')
     }
     // Deny all pending permission prompts before clearing
-    for (const [toolUseId, pending] of this.pendingPermissionPrompts) {
+    for (const [, pending] of this.pendingPermissionPrompts) {
       pending.resolve({
         behavior: 'deny',
         message: 'Query interrupted',
@@ -803,11 +944,11 @@ class QueryImpl implements Query {
     // Find the last assistant message UUID that has a file-history snapshot
     const fileHistory = state.fileHistory
     for (let i = messages.length - 1; i >= 0; i--) {
-      const msg = messages[i]
-      const messageId = (msg as any)?.uuid as string | undefined
+      const msg = messages[i] as { uuid?: string } | undefined
+      const messageId = msg?.uuid
       if (!messageId) continue
 
-      if (fileHistoryCanRestore(fileHistory, messageId as any)) {
+      if (fileHistoryCanRestore(fileHistory, messageId as UUID)) {
         // Synchronous check — return canRewind: true with the messageId.
         // Use rewindFilesAsync() to actually perform the rewind.
         return { canRewind: true }
@@ -829,11 +970,11 @@ class QueryImpl implements Query {
     const fileHistory = state.fileHistory
     let targetMessageId: string | undefined
     for (let i = messages.length - 1; i >= 0; i--) {
-      const msg = messages[i]
-      const messageId = (msg as any)?.uuid as string | undefined
+      const msg = messages[i] as { uuid?: string } | undefined
+      const messageId = msg?.uuid
       if (!messageId) continue
 
-      if (fileHistoryCanRestore(fileHistory, messageId as any)) {
+      if (fileHistoryCanRestore(fileHistory, messageId as UUID)) {
         targetMessageId = messageId
         break
       }
@@ -844,7 +985,7 @@ class QueryImpl implements Query {
     }
 
     // Get diff stats before rewinding (async)
-    const diffStats = await fileHistoryGetDiffStats(fileHistory, targetMessageId as any)
+    const diffStats = await fileHistoryGetDiffStats(fileHistory, targetMessageId as UUID)
 
     // Perform the actual rewind
     try {
@@ -853,7 +994,7 @@ class QueryImpl implements Query {
           ...prev,
           fileHistory: updater(prev.fileHistory),
         })),
-        targetMessageId as any,
+        targetMessageId as UUID,
       )
 
       return {
@@ -889,7 +1030,7 @@ class QueryImpl implements Query {
   supportedAgents(): string[] {
     const state = this.appStateStore.getState()
     const agents = state.agentDefinitions?.activeAgents
-    return agents?.map((a: any) => a.agentType).filter(Boolean) ?? []
+    return agents?.map((a) => a.agentType).filter(Boolean) ?? []
   }
 
   mcpServerStatus(): McpServerStatus[] {
@@ -904,10 +1045,10 @@ class QueryImpl implements Query {
         base.serverInfo = client.serverInfo
       }
       if (client.type === 'failed') {
-        base.error = (client as any).error
+        base.error = client.error
       }
       if ('config' in client) {
-        const cfg = (client as any).config
+        const cfg = client.config
         if (cfg?.scope) base.scope = cfg.scope
       }
       return base
@@ -1036,6 +1177,8 @@ export function query(params: {
   // (Claude SDK convention: { FOO: undefined } means "unset inherited FOO")
   const rawEnvOverrides = options.env ?? settings?.env
   const envOverrides: Record<string, string | undefined> | undefined = rawEnvOverrides
+    ? Object.fromEntries(canonicalizeEnvEntries(Object.entries(rawEnvOverrides)))
+    : undefined
 
   // Ensure init() has been called (memoized, safe to call multiple times).
   // We fire-and-forget the init promise — QueryEngine.submitMessage() will
@@ -1070,7 +1213,7 @@ export function query(params: {
   const appStateStore = createStore<AppState>(stateWithPermissions)
 
   // Get tools filtered by permission context
-  const tools = getTools(permissionContext)
+  const tools = getTools(permissionContext, SDK_TOOL_POOL_OPTIONS)
 
   // Create file state cache
   const readFileCache = createFileStateCacheWithSizeLimit(100)
@@ -1099,7 +1242,7 @@ export function query(params: {
   // Also pass sessionId, fork/forkSession, continue, cwd, resumeSessionAt, and agents.
   const effectiveSessionId = options.sessionId || options.resume
   const shouldFork = options.fork || options.forkSession
-  const queryImpl = new QueryImpl(null, prompt, ac, appStateStore, envOverrides, effectiveSessionId, shouldFork, options.continue, cwd, options.resumeSessionAt, options.agents, options.mcpServers, permissionContext)
+  const queryImpl = new QueryImpl(null, prompt, ac, appStateStore, envOverrides, effectiveSessionId, shouldFork, options.continue, cwd, options.resumeSessionAt, options.agents, options.mcpServers, permissionContext, options.hooks)
 
   // Build the canUseTool that supports external permission resolution.
   // When no user canUseTool callback is provided, this creates a pending
@@ -1155,6 +1298,6 @@ export async function queryAsync(params: {
   prompt: string | AsyncIterable<SDKUserMessage>
   options?: QueryOptions
 }): Promise<Query> {
-  await init()
+  await runOutsideSdkContext(init)
   return query(params)
 }

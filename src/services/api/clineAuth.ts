@@ -11,13 +11,14 @@
  * during a long openclaude session we refresh the token ourselves and write the
  * rotated credentials back to providers.json to keep Cline in sync.
  *
- * Enabled with CLAUDE_CODE_USE_CLINE=1. Wire-up lives in client.ts (routing),
+ * Enabled with OPENCLAUDE_USE_CLINE=1. Wire-up lives in client.ts (routing),
  * providerConfig.ts (base URL + model prefix) and openaiShim.ts (bearer).
  */
 import { readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
+import { createCombinedAbortSignal } from '../../utils/combinedAbortSignal.js'
 import { isEnvTruthy } from '../../utils/envUtils.js'
 
 export const CLINE_API_BASE_URL = 'https://api.cline.bot/api/v1'
@@ -55,7 +56,7 @@ type ClineProvidersFile = {
 }
 
 export function isClineMode(): boolean {
-  return isEnvTruthy(process.env.CLAUDE_CODE_USE_CLINE)
+  return isEnvTruthy(process.env.OPENCLAUDE_USE_CLINE)
 }
 
 /** True when a base URL targets the Cline gateway host. */
@@ -175,29 +176,33 @@ async function refreshWorkosToken(auth: ClineAuth): Promise<ClineAuth> {
     throw new Error('Cline token is missing a client_id claim; cannot refresh. Re-login via the Cline app.')
   }
 
-  const response = await fetch(WORKOS_TOKEN_ENDPOINT, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({
-      grant_type: 'refresh_token',
-      refresh_token: auth.refreshToken,
-      client_id: clientId,
-    }),
-    signal: AbortSignal.timeout(REFRESH_TIMEOUT_MS),
+  const { signal, cleanup } = createCombinedAbortSignal(undefined, {
+    timeoutMs: REFRESH_TIMEOUT_MS,
   })
-
-  if (!response.ok) {
-    const detail = await response.text().catch(() => '')
-    throw new Error(
-      `Cline token refresh failed (${response.status})${detail ? `: ${detail}` : ''}. Re-login via the Cline app.`,
-    )
+  let json: unknown
+  try {
+    const response = await fetch(WORKOS_TOKEN_ENDPOINT, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: auth.refreshToken,
+        client_id: clientId,
+      }),
+      signal,
+    })
+    if (!response.ok) {
+      throw new Error(`Cline token refresh failed (${response.status}). Re-login via the Cline app.`)
+    }
+    json = await response.json()
+  } finally {
+    cleanup()
   }
-
-  const json = (await response.json()) as {
-    access_token?: string
-    refresh_token?: string
-  }
-  if (!json.access_token || !json.refresh_token) {
+  if (
+    !json || typeof json !== 'object' ||
+    !('access_token' in json) || typeof json.access_token !== 'string' || !json.access_token ||
+    !('refresh_token' in json) || typeof json.refresh_token !== 'string' || !json.refresh_token
+  ) {
     throw new Error('Cline token refresh returned an invalid response.')
   }
 

@@ -10,6 +10,7 @@ export type TransportKind =
   | 'openai-compatible'
   | 'local'
   | 'gemini-native'
+  | 'gemini-vertex'
   | 'bedrock'
   | 'vertex'
 
@@ -32,6 +33,8 @@ export interface OpenAIShimTransportConfig {
   supportsApiFormatSelection?: boolean
   defaultApiFormat?: 'chat_completions' | 'responses' | 'responses_compat'
   requiredApiFormat?: 'chat_completions' | 'responses' | 'responses_compat'
+  /** Chat Completions tool calls cannot carry an active reasoning effort. */
+  suppressReasoningWithChatTools?: boolean
   supportsAuthHeaders?: boolean
   ui?: OpenAIShimUiConfig
   defaultAuthHeader?: OpenAIShimAuthHeaderConfig
@@ -43,6 +46,8 @@ export interface OpenAIShimTransportConfig {
   enableToolStreaming?: boolean
   maxTokensField?: OpenAIShimTokenField
   removeBodyFields?: string[]
+  /** Whether the endpoint accepts image content parts. Defaults to true. */
+  supportsImageInputs?: boolean
   /** Override the endpoint path for this model (e.g., '/responses', '/messages'). */
   endpointPath?: string
 }
@@ -85,6 +90,9 @@ export interface TransportConfig {
   kind: TransportKind
   headers?: Record<string, string>
   openaiShim?: OpenAIShimTransportConfig
+  anthropicProxy?: {
+    supportsCustomHeaders?: boolean
+  }
 }
 
 export interface CatalogTransportOverrides {
@@ -109,6 +117,14 @@ export interface ModelCatalogEntry {
   label?: string
   default?: boolean
   hidden?: boolean
+  /**
+   * ISO-8601 instant after which the entry is dropped from catalog
+   * resolution (model picker, gateway catalogs, runtime limits). For
+   * time-boxed launches — e.g. a free window the gateway delists
+   * server-side — so the picker never offers a model the gateway will
+   * reject. An unparseable date fails open (the entry stays visible).
+   */
+  availableUntil?: string
   modelDescriptorId?: string
   capabilities?: CapabilityFlags
   reasoning?: ReasoningControlMetadata
@@ -348,6 +364,11 @@ export interface ModelDescriptor {
   reasoning?: ReasoningControlMetadata
   contextWindow?: number
   maxOutputTokens?: number
+  /**
+   * Restrict shared runtime metadata to catalog entries that explicitly
+   * reference this descriptor. Omit for the legacy global model-name fallback.
+   */
+  runtimeMetadataScope?: 'global' | 'catalog'
   cacheConfig?: CacheConfig
 }
 

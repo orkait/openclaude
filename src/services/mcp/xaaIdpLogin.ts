@@ -16,25 +16,25 @@ import {
   OpenIdProviderDiscoveryMetadataSchema,
 } from '@modelcontextprotocol/sdk/shared/auth.js'
 import { randomBytes } from 'crypto'
-import { createServer, type Server } from 'http'
+import type { Server } from 'http'
 import { parse } from 'url'
 import xss from 'xss'
 import { openBrowser } from '../../utils/browser.js'
 import { createCombinedAbortSignal } from '../../utils/combinedAbortSignal.js'
 import { isEnvTruthy } from '../../utils/envUtils.js'
-import { toError } from '../../utils/errors.js'
+import { errorMessage, toError } from '../../utils/errors.js'
 import { logMCPDebug } from '../../utils/log.js'
-import { getPlatform } from '../../utils/platform.js'
 import { getSecureStorage } from '../../utils/secureStorage/index.js'
 import { getInitialSettings } from '../../utils/settings/settings.js'
 import { jsonParse } from '../../utils/slowOperations.js'
 import {
   validateXaaIdpCallbackParams,
 } from './xaaIdpCallback.js'
-import { buildRedirectUri, findAvailablePort } from './oauthPort.js'
+import { type CredentialScope, resumeIn } from './credentialScope.js'
+import { buildRedirectUri, openCallbackServer } from './oauthPort.js'
 
 export function isXaaEnabled(): boolean {
-  return isEnvTruthy(process.env.CLAUDE_CODE_ENABLE_XAA)
+  return isEnvTruthy(process.env.OPENCLAUDE_ENABLE_XAA)
 }
 
 export type XaaIdpSettings = {
@@ -77,6 +77,12 @@ export type IdpLoginOptions = {
   /** If true, don't auto-open the browser — just call onAuthorizationUrl */
   skipBrowserOpen?: boolean
   abortSignal?: AbortSignal
+  /**
+   * Where the login finishes once the user is back from the IdP, for a
+   * caller whose environment will not be the same by then. See
+   * `CredentialScope`.
+   */
+  credentialScope?: CredentialScope
 }
 
 /**
@@ -205,10 +211,11 @@ export function clearIdpClientSecret(idpIssuer: string): void {
 // the fix. Exported because auth.ts needs the same discovery.
 export async function discoverOidc(
   idpIssuer: string,
+  abortSignal?: AbortSignal,
 ): Promise<OpenIdProviderDiscoveryMetadata> {
   const base = idpIssuer.endsWith('/') ? idpIssuer : idpIssuer + '/'
   const url = new URL('.well-known/openid-configuration', base)
-  const { signal, cleanup } = createCombinedAbortSignal(undefined, {
+  const { signal, cleanup } = createCombinedAbortSignal(abortSignal, {
     timeoutMs: IDP_REQUEST_TIMEOUT_MS,
   })
   try {
@@ -274,19 +281,17 @@ function jwtExp(jwt: string): number | undefined {
 }
 
 /**
- * Wait for the OAuth authorization code on a local callback server.
- * Returns the code once /callback is hit with a matching state.
- *
- * `onListening` fires after the socket is actually bound — use it to defer
- * browser-open so EADDRINUSE surfaces before a spurious tab pops open.
+ * Wait for the OAuth authorization code on a callback server that is already
+ * listening, and close it. Returns the code once /callback is hit with a
+ * matching state. `onReady` fires when a callback can be handled.
  */
 function waitForCallback(
-  port: number,
+  callbackServer: Server,
   expectedState: string,
   abortSignal: AbortSignal | undefined,
-  onListening: () => void,
+  onReady: () => void,
 ): Promise<string> {
-  let server: Server | null = null
+  let server: Server | null = callbackServer
   let timeoutId: NodeJS.Timeout | null = null
   let abortHandler: (() => void) | null = null
   const cleanup = () => {
@@ -328,7 +333,7 @@ function waitForCallback(
       abortSignal.addEventListener('abort', abortHandler, { once: true })
     }
 
-    server = createServer((req, res) => {
+    callbackServer.on('request', (req, res) => {
       const parsed = parse(req.url || '', true)
       if (parsed.pathname !== '/callback') {
         res.writeHead(404)
@@ -384,36 +389,21 @@ function waitForCallback(
       resolveOnce(result.code)
     })
 
-    server.on('error', (err: NodeJS.ErrnoException) => {
-      if (err.code === 'EADDRINUSE') {
-        const findCmd =
-          getPlatform() === 'windows'
-            ? `netstat -ano | findstr :${port}`
-            : `lsof -ti:${port} -sTCP:LISTEN`
-        rejectOnce(
-          new Error(
-            `XAA IdP: callback port ${port} is already in use. Run \`${findCmd}\` to find the holder.`,
-          ),
-        )
-      } else {
-        rejectOnce(new Error(`XAA IdP: callback server failed: ${err.message}`))
-      }
+    callbackServer.on('error', err => {
+      rejectOnce(new Error(`XAA IdP: callback server failed: ${err.message}`))
     })
-
-    server.listen(port, '127.0.0.1', () => {
-      try {
-        onListening()
-      } catch (e) {
-        rejectOnce(toError(e))
-      }
-    })
-    server.unref()
+    callbackServer.unref()
     timeoutId = setTimeout(
       rej => rej(new Error('XAA IdP: login timed out')),
       IDP_LOGIN_TIMEOUT_MS,
       rejectOnce,
     )
     timeoutId.unref()
+    try {
+      onReady()
+    } catch (e) {
+      rejectOnce(toError(e))
+    }
   })
 }
 
@@ -426,7 +416,14 @@ export async function acquireIdpIdToken(
 ): Promise<string> {
   const { idpIssuer, idpClientId } = opts
 
-  const cached = getCachedIdpIdToken(idpIssuer)
+  // The cached id_token belongs to the namespace the flow began in, like
+  // the client secret read above: another turn may have applied its own
+  // environment while setup was pending, and a read outside the scope
+  // would look in that namespace instead. The read is quick — the browser
+  // wait below stays outside the scope.
+  const cached = await resumeIn(opts.credentialScope, async () =>
+    getCachedIdpIdToken(idpIssuer),
+  )
   if (cached) {
     logMCPDebug('xaa', `Using cached id_token for ${idpIssuer}`)
     return cached
@@ -434,8 +431,12 @@ export async function acquireIdpIdToken(
 
   logMCPDebug('xaa', `No cached id_token for ${idpIssuer}; starting OIDC login`)
 
-  const metadata = await discoverOidc(idpIssuer)
-  const port = opts.callbackPort ?? (await findAvailablePort())
+  const metadata = await discoverOidc(idpIssuer, opts.abortSignal)
+  const { server, port } = await openCallbackServer(opts.callbackPort).catch(
+    error => {
+      throw new Error(`XAA IdP: ${errorMessage(error)}`)
+    },
+  )
   const redirectUri = buildRedirectUri(port)
   const state = randomBytes(32).toString('base64url')
   const clientInformation: OAuthClientInformation = {
@@ -452,14 +453,13 @@ export async function acquireIdpIdToken(
       scope: 'openid',
       state,
     },
-  )
+  ).catch(error => {
+    server.close()
+    throw error
+  })
 
-  // Open the browser only after the socket is actually bound — listen() is
-  // async, and on the fixed-callbackPort path EADDRINUSE otherwise surfaces
-  // after a spurious tab has already popped. Mirrors the auth.ts pattern of
-  // wrapping sdkAuth inside server.listen's callback.
   const authorizationCode = await waitForCallback(
-    port,
+    server,
     state,
     opts.abortSignal,
     () => {
@@ -479,18 +479,25 @@ export async function acquireIdpIdToken(
     authorizationCode,
     codeVerifier,
     redirectUri,
-    fetchFn: (url, init) => {
+    // The login's signal and the timeout cover the whole exchange, body
+    // included: it is read before cleanup and handed back buffered.
+    fetchFn: async (url, init) => {
       const { signal, cleanup } = createCombinedAbortSignal(init?.signal ?? undefined, {
+        signalB: opts.abortSignal,
         timeoutMs: IDP_REQUEST_TIMEOUT_MS,
       })
-      // eslint-disable-next-line eslint-plugin-n/no-unsupported-features/node-builtins
-      return fetch(url, {
-        ...init,
-        signal,
-      }).finally(cleanup)
+      try {
+        // eslint-disable-next-line eslint-plugin-n/no-unsupported-features/node-builtins
+        const response = await fetch(url, { ...init, signal })
+        // eslint-disable-next-line eslint-plugin-n/no-unsupported-features/node-builtins
+        return new Response(response.body && (await response.arrayBuffer()), response)
+      } finally {
+        cleanup()
+      }
     },
   })
-  if (!tokens.id_token) {
+  const idToken = tokens.id_token
+  if (!idToken) {
     throw new Error(
       'XAA IdP: token response missing id_token (check scope=openid)',
     )
@@ -499,16 +506,31 @@ export async function acquireIdpIdToken(
   // Prefer the id_token's own exp claim; fall back to expires_in.
   // expires_in is for the access_token and may differ from the id_token
   // lifetime. If neither is present, default to 1h.
-  const expFromJwt = jwtExp(tokens.id_token)
+  const expFromJwt = jwtExp(idToken)
   const expiresAt = expFromJwt
     ? expFromJwt * 1000
     : Date.now() + (tokens.expires_in ?? 3600) * 1000
 
-  saveIdpIdToken(idpIssuer, tokens.id_token, expiresAt)
+  // A login cancelled once the exchange has answered still gets here. Caching
+  // its id_token would replace whatever a newer login has cached for this
+  // issuer.
+  if (opts.abortSignal?.aborted) {
+    throw new Error('XAA IdP: login cancelled')
+  }
+  // The user has been to the IdP, and the turn that started the login may
+  // have ended while they were there: the id_token is cached where the login
+  // began (see CredentialScope).
+  await resumeIn(opts.credentialScope, async () => {
+    // Cancellation can also arrive while the scope waits for another turn.
+    if (opts.abortSignal?.aborted) {
+      throw new Error('XAA IdP: login cancelled')
+    }
+    saveIdpIdToken(idpIssuer, idToken, expiresAt)
+  })
   logMCPDebug(
     'xaa',
     `Cached id_token for ${idpIssuer} (expires ${new Date(expiresAt).toISOString()})`,
   )
 
-  return tokens.id_token
+  return idToken
 }

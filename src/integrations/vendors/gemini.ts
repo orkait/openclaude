@@ -2,7 +2,7 @@ import { defineVendor } from '../define.js'
 
 export default defineVendor({
   id: 'gemini',
-  label: 'Google Gemini',
+  label: 'Google AI / Gemini',
   classification: 'native',
   defaultBaseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
   defaultModel: 'gemini-3-flash-preview',
@@ -20,16 +20,16 @@ export default defineVendor({
   },
   preset: {
     id: 'gemini',
-    description: 'Gemini OpenAI-compatible endpoint',
+    description: 'Google AI / Gemini OpenAI-compatible endpoint',
     apiKeyEnvVars: ['GEMINI_API_KEY'],
   },
   validation: {
     kind: 'gemini-credential',
     routing: {
-      enablementEnvVar: 'CLAUDE_CODE_USE_GEMINI',
+      enablementEnvVar: 'OPENCLAUDE_USE_GEMINI',
     },
     missingCredentialMessage:
-      'GEMINI_API_KEY, GOOGLE_API_KEY, GEMINI_ACCESS_TOKEN, or Google ADC credentials are required when CLAUDE_CODE_USE_GEMINI=1.',
+      'GEMINI_API_KEY, GOOGLE_API_KEY, GEMINI_ACCESS_TOKEN, or Google ADC credentials are required when OPENCLAUDE_USE_GEMINI=1.',
   },
   catalog: {
     source: 'static',

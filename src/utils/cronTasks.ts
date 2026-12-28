@@ -1,4 +1,4 @@
-// Scheduled prompts, stored in <project>/.claude/scheduled_tasks.json.
+// Scheduled prompts, stored in <project>/.openclaude/scheduled_tasks.json.
 //
 // Tasks come in two flavors:
 //   - One-shot (recurring: false/undefined) — fire once, then auto-delete.
@@ -21,7 +21,7 @@ import {
 } from '../bootstrap/state.js'
 import { computeNextCronRun, parseCronExpression } from './cron.js'
 import { logForDebugging } from './debug.js'
-import { isFsInaccessible } from './errors.js'
+import { getErrnoCode, isFsInaccessible } from './errors.js'
 import { getFsImplementation } from './fsOperations.js'
 import { safeParseJSON } from './json.js'
 import { logError } from './log.js'
@@ -71,7 +71,11 @@ export type CronTask = {
 
 type CronFile = { tasks: CronTask[] }
 
-const CRON_FILE_REL = join('.claude', 'scheduled_tasks.json')
+export type CronTasksReadResult =
+  | { ok: true; tasks: CronTask[] }
+  | { ok: false }
+
+const CRON_FILE_REL = join('.openclaude', 'scheduled_tasks.json')
 
 /**
  * Path to the cron file. `dir` defaults to getProjectRoot() — pass it
@@ -83,26 +87,32 @@ export function getCronFilePath(dir?: string): string {
 }
 
 /**
- * Read and parse .claude/scheduled_tasks.json. Returns an empty task list if the file
+ * Read and parse .openclaude/scheduled_tasks.json. Returns an empty task list if the file
  * is missing, empty, or malformed. Tasks with invalid cron strings are
  * silently dropped (logged at debug level) so a single bad entry never
  * blocks the whole file.
  */
 export async function readCronTasks(dir?: string): Promise<CronTask[]> {
+  const result = await readCronTasksResult(dir)
+  return result.ok ? result.tasks : []
+}
+
+/** Distinguish an observed empty schedule from an unreadable or partial file. */
+export async function readCronTasksResult(dir?: string): Promise<CronTasksReadResult> {
   const fs = getFsImplementation()
   let raw: string
   try {
     raw = await fs.readFile(getCronFilePath(dir), { encoding: 'utf-8' })
   } catch (e: unknown) {
-    if (isFsInaccessible(e)) return []
-    logError(e)
-    return []
+    if (getErrnoCode(e) === 'ENOENT') return { ok: true, tasks: [] }
+    if (!isFsInaccessible(e)) logError(e)
+    return { ok: false }
   }
 
   const parsed = safeParseJSON(raw, false)
-  if (!parsed || typeof parsed !== 'object') return []
+  if (!parsed || typeof parsed !== 'object') return { ok: false }
   const file = parsed as Partial<CronFile>
-  if (!Array.isArray(file.tasks)) return []
+  if (!Array.isArray(file.tasks)) return { ok: false }
 
   const out: CronTask[] = []
   for (const t of file.tasks) {
@@ -136,7 +146,7 @@ export async function readCronTasks(dir?: string): Promise<CronTask[]> {
       ...(t.permanent ? { permanent: true } : {}),
     })
   }
-  return out
+  return { ok: true, tasks: out }
 }
 
 /**
@@ -158,7 +168,7 @@ export function hasCronTasksSync(dir?: string): boolean {
 }
 
 /**
- * Overwrite .claude/scheduled_tasks.json with the given tasks. Creates .claude/ if
+ * Overwrite .openclaude/scheduled_tasks.json with the given tasks. Creates .openclaude/ if
  * missing. Empty task list writes an empty file (rather than deleting) so
  * the file watcher sees a change event on last-task-removed.
  */
@@ -167,7 +177,7 @@ export async function writeCronTasks(
   dir?: string,
 ): Promise<void> {
   const root = dir ?? getProjectRoot()
-  await mkdir(join(root, '.claude'), { recursive: true })
+  await mkdir(join(root, '.openclaude'), { recursive: true })
   // Strip the runtime-only `durable` flag — everything on disk is durable
   // by definition, and keeping the flag out means readCronTasks() naturally
   // yields durable: undefined without having to set it explicitly.
@@ -187,7 +197,7 @@ export async function writeCronTasks(
  *
  * When `durable` is false the task is held in process memory only
  * (bootstrap/state.ts) — it fires on schedule this session but is never
- * written to .claude/scheduled_tasks.json and dies with the process. The
+ * written to .openclaude/scheduled_tasks.json and dies with the process. The
  * scheduler merges session tasks into its tick loop directly, so no file
  * change event is needed.
  */

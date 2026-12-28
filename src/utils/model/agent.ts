@@ -43,7 +43,7 @@ export function getAgentModel(
   toolSpecifiedModel?: string,
   permissionMode?: PermissionMode,
 ): string {
-  const subagentModelOverride = process.env.CLAUDE_CODE_SUBAGENT_MODEL
+  const subagentModelOverride = process.env.OPENCLAUDE_SUBAGENT_MODEL
   if (subagentModelOverride && !isPinnedAgentModel(agentModel)) {
     return parseUserSpecifiedModel(subagentModelOverride)
   }
