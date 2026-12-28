@@ -488,8 +488,7 @@ function parseModelDescriptor(model: string): ModelDescriptor {
 
 export function isCodexAlias(model: string): boolean {
   const { baseModel } = parseModelIdentity(model)
-  return Object.hasOwn(CODEX_ALIAS_MODELS, baseModel.toLowerCase()) ||
-    getCodexModel(baseModel) !== undefined
+  return Object.hasOwn(CODEX_ALIAS_MODELS, baseModel.toLowerCase())
 }
 
 function isOpenAICodexShortcutAlias(model: string): boolean {
@@ -1104,8 +1103,7 @@ export function resolveProviderRequest(options?: {
   const githubEnterpriseEnvUrl = asGithubEnterpriseEnvUrl(
     processEnv.GITHUB_ENTERPRISE_URL,
   )
-  const isCodexModelForGithub = isGithubMode &&
-    Object.hasOwn(CODEX_ALIAS_MODELS, parseModelIdentity(requestedModel).baseModel.toLowerCase())
+  const isCodexModelForGithub = isGithubMode && isCodexAlias(requestedModel)
   const envBaseUrl =
     isCodexModelForGithub &&
     envBaseUrlRaw &&

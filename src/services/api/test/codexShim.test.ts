@@ -277,7 +277,7 @@ describe('Codex provider config', () => {
     expect(supportsCodexReasoningEffort(model)).toBe(true)
     expect(resolveProviderRequest({
       model: model + '?reasoning=high',
-      processEnv: {},
+      processEnv: { OPENAI_BASE_URL: 'https://chatgpt.com/backend-api/codex' },
     })).toMatchObject({
       resolvedModel: model,
       transport: 'codex_responses',
