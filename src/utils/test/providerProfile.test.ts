@@ -35,7 +35,10 @@ import {
   deleteProfileFile,
   getDefaultProfileFilePath,
   isDefaultStartupProviderEnv,
+  isManagedOrcarouterCredential,
   maskSecretForDisplay,
+  orcarouterCredentialFingerprint,
+  PROFILE_ORCAROUTER_KEY_SHA256,
   hasExplicitProviderSelection,
   loadProfileFile,
   PROFILE_FILE_NAME,
@@ -75,6 +78,14 @@ beforeEach(async () => {
 
 afterEach(() => {
   releaseEnvMutex()
+})
+
+test('new OrcaRouter markers identify only their original managed credential', () => {
+  const marker = orcarouterCredentialFingerprint('selected-key')
+  assert.ok(marker.startsWith('hmac-v1:'))
+  const env = { [PROFILE_ORCAROUTER_KEY_SHA256]: marker, ORCAROUTER_API_KEY: 'selected-key' }
+  assert.equal(isManagedOrcarouterCredential(env), true)
+  assert.equal(isManagedOrcarouterCredential({ ...env, ORCAROUTER_API_KEY: 'replacement' }), false)
 })
 
 test('matching persisted ollama env is reused for ollama launch', async () => {

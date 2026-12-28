@@ -7,7 +7,7 @@ import {
   PROVIDER_SELECTION_FLAGS,
   type ProviderSelectionFlag,
 } from './providerSelectionFlags.js'
-import { createHash, createHmac } from 'node:crypto'
+import { createHmac, hash } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import {
@@ -93,8 +93,10 @@ function managedCredentialFingerprint(value: string): string {
     .digest('hex')
 }
 
+const ORCAROUTER_MARKER_PREFIX = 'hmac-v1:'
+
 export function orcarouterCredentialFingerprint(value: string): string {
-  return createHash('sha256').update(sanitizeApiKey(value)?.trim() ?? '').digest('hex')
+  return ORCAROUTER_MARKER_PREFIX + managedCredentialFingerprint(value)
 }
 
 export function runcrateCredentialFingerprint(value: string): string {
@@ -105,7 +107,11 @@ export function isManagedOrcarouterCredential(env: NodeJS.ProcessEnv): boolean {
   const key = sanitizeApiKey(env.ORCAROUTER_API_KEY)
   // Credential origin is independent of selection markers: legacy profile
   // files have no plural profile id, and rebuilding an env can reset selection.
-  return !!key && env[PROFILE_ORCAROUTER_KEY_SHA256] === orcarouterCredentialFingerprint(key)
+  const marker = env[PROFILE_ORCAROUTER_KEY_SHA256]
+  if (!key || !marker) return false
+  return marker.startsWith(ORCAROUTER_MARKER_PREFIX)
+    ? marker === orcarouterCredentialFingerprint(key)
+    : marker === hash('sha256', key.trim(), 'hex')
 }
 
 export function isManagedRuncrateCredential(env: NodeJS.ProcessEnv): boolean {
