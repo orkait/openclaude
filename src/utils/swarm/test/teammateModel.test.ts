@@ -61,9 +61,9 @@ test('getHardcodedTeammateModelFallback is provider-aware (Bedrock gets the Opus
   )
 })
 
-test('getHardcodedTeammateModelFallback returns the Codex default (GPT-5.6 Sol) for codex', async () => {
+test('getHardcodedTeammateModelFallback returns the Codex default for codex', async () => {
   const { getHardcodedTeammateModelFallback } =
     await importFreshTeammateModelModule('codex')
 
-  expect(getHardcodedTeammateModelFallback()).toBe('gpt-5.6-sol')
+  expect(getHardcodedTeammateModelFallback()).toBe('gpt-6.3-astra')
 })

@@ -520,6 +520,18 @@ test('unknown openai-compatible models use the 128k fallback window (not 8k, see
   expect(getContextWindowForModel('some-unknown-3p-model')).toBe(128_000)
 })
 
+test.each([
+  ['gpt-6.3-astra', 272_000],
+  ['gpt-6.2-sol', 500_000],
+  ['gpt-6.1-terra', 500_000],
+  ['gpt-5.6-luna', 272_000],
+])('uses the Codex context window for %s', (model, contextWindow) => {
+  process.env.OPENCLAUDE_USE_OPENAI = '1'
+  process.env.OPENAI_BASE_URL = 'https://chatgpt.com/backend-api/codex'
+  process.env.OPENAI_MODEL = model
+  expect(getContextWindowForModel(model)).toBe(contextWindow)
+})
+
 test('a custom context suffix takes precedence over model metadata', () => {
   expect(resolveContextWindowForModel('local-model[512k]')).toEqual({
     contextWindow: 512_000,

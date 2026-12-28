@@ -573,13 +573,13 @@ test('buildCodexProfileEnv derives oauth source from secure storage when no expl
   )
 
   const env = buildCodexProfileEnv({
-    model: 'codexplan',
+    model: 'gpt-6.2-sol',
     processEnv: {},
   })
 
   expect(env).toEqual({
     OPENAI_BASE_URL: 'https://chatgpt.com/backend-api/codex',
-    OPENAI_MODEL: 'codexplan',
+    OPENAI_MODEL: 'gpt-6.2-sol',
     CHATGPT_ACCOUNT_ID: 'acct_secure_storage',
     CODEX_CREDENTIAL_SOURCE: 'oauth',
   })
@@ -819,7 +819,7 @@ test('getProviderWizardDefaults ignores poisoned current provider values', () =>
   expect(defaults.geminiModel).toBe('gemini-3-flash-preview')
 })
 
-test('CodexCredentialStep renders the codexplan Sol description', async () => {
+test('CodexCredentialStep offers the plan alias and direct models', async () => {
   const previousApiKey = process.env.CODEX_API_KEY
   const previousAccountId = process.env.CHATGPT_ACCOUNT_ID
   let instance: Instance | undefined
@@ -836,8 +836,9 @@ test('CodexCredentialStep renders the codexplan Sol description', async () => {
     instance = result.instance
 
     expect(result.output).toContain(
-      'GPT-5.6 Sol with higher reasoning on the Codex backend',
+      'GPT-6.3 Astra with high reasoning on the Codex backend',
     )
+    expect(result.output).toContain('gpt-6.2-sol')
   } finally {
     instance?.unmount()
     if (previousApiKey === undefined) delete process.env.CODEX_API_KEY

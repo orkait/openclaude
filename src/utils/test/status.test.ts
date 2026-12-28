@@ -140,7 +140,7 @@ test('buildAPIProviderProperties keeps Codex-specific labels on the shared OpenA
     DEFAULT_CODEX_BASE_URL,
   )
   expect(await readPropertyValue('Model', 'codex')).toBe(
-    'gpt-5.6-sol (high)',
+    'gpt-6.3-astra (high)',
   )
 })
 

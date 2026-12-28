@@ -1,3 +1,4 @@
+import { getCodexModel, isCodexBaseUrl } from './codexModels.js'
 import type {
   ModelCatalogEntry,
   OpenAIShimTransportConfig,
@@ -579,6 +580,9 @@ export function resolveModelRuntimeLimitsWithSource(options: {
       activeProfileBaseUrl: options?.baseUrl,
     })
   const modelApiName = getBaseModelApiName(options.model) ?? options.model
+  const codexModel = isCodexBaseUrl(runtimeEnv.OPENAI_BASE_URL || runtimeEnv.OPENAI_API_BASE)
+    ? getCodexModel(modelApiName)
+    : undefined
   const catalogEntry = findCatalogEntryForApiName(
     routeId, modelApiName, runtimeEnv, options.baseUrl,
   )
@@ -629,7 +633,7 @@ export function resolveModelRuntimeLimitsWithSource(options: {
     [ModelContextWindowSource, number | null | undefined]
   > = [
     ['env-exact', externalContextWindow.exact],
-    ['route-catalog', catalogEntry?.contextWindow],
+    ['route-catalog', codexModel?.contextWindow ?? catalogEntry?.contextWindow],
     ['env-prefix', externalContextWindow.prefix],
     ['model-limits', externalContextWindow.settings],
     ['discovery', cachedCatalogEntry?.contextWindow],

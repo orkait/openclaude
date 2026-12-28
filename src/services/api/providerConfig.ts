@@ -3,6 +3,9 @@ import { createHmac } from 'node:crypto'
 import { isIP } from 'node:net'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { CODEX_DEFAULT, getCodexModel, isCodexBaseUrl } from '../../integrations/codexModels.js'
+
+export { isCodexBaseUrl }
 
 import {
   isCodexRefreshFailureCoolingDown,
@@ -110,7 +113,7 @@ const CODEX_ALIAS_MODELS: Record<
   }
 > = {
   codexplan: {
-    model: 'gpt-5.6-sol',
+    model: CODEX_DEFAULT.id,
     reasoningEffort: 'high',
   },
   // GPT-5.6 family (July 2026). `gpt-5.6` follows the Codex CLI convention of
@@ -800,19 +803,6 @@ export function shouldAttemptLocalToollessRetry(options: {
   return isLikelyOllamaEndpoint(options.baseUrl)
 }
 
-export function isCodexBaseUrl(baseUrl: string | undefined): boolean {
-  if (!baseUrl) return false
-  try {
-    const parsed = new URL(baseUrl)
-    return (
-      parsed.hostname === 'chatgpt.com' &&
-      parsed.pathname.replace(/\/+$/, '') === '/backend-api/codex'
-    )
-  } catch {
-    return false
-  }
-}
-
 function normalizeGithubModelSegment(requestedModel: string): string {
   const noQuery = requestedModel.split('?', 1)[0] ?? requestedModel
   const trimmed = noQuery.trim()
@@ -1127,13 +1117,12 @@ export function resolveProviderRequest(options?: {
 
   const shellModel = processEnv.OPENAI_MODEL?.trim() ?? ''
   const envIsCodexShortcut = isOpenAICodexShortcutAlias(shellModel)
-  const envResolvedCodexModel = envIsCodexShortcut
-    ? parseModelDescriptor(shellModel).baseModel
+  const envCodexDescriptor = envIsCodexShortcut
+    ? parseModelDescriptor(shellModel)
     : null
   const requestedMatchesEnvCodexShortcut =
     Boolean(options?.model) &&
-    Boolean(envResolvedCodexModel) &&
-    descriptor.baseModel === envResolvedCodexModel
+    descriptor.baseModel === envCodexDescriptor?.baseModel
   const isCodexAliasModel =
     isOpenAICodexShortcutAlias(requestedModel) || requestedMatchesEnvCodexShortcut
   // A non-shortcut Codex alias launched with no endpoint identity anywhere
@@ -1259,13 +1248,18 @@ export function resolveProviderRequest(options?: {
   // default. Explicit picks (the /effort override or a ?reasoning= query)
   // still flow on every transport, and codexplan keeps its existing behavior
   // of carrying its high default effort everywhere.
+  const codexDefault = requestedMatchesEnvCodexShortcut
+    ? envCodexDescriptor?.reasoning?.effort
+    : getCodexModel(descriptor.baseModel)?.effort
   const requestedReasoning = options?.reasoningEffortOverride
     ? { effort: options.reasoningEffortOverride }
     : descriptor.reasoningFromAlias &&
         transport !== 'codex_responses' &&
         /^gpt-5\.6(?:-|$|[?[])/i.test(requestedModel.trim())
       ? undefined
-      : descriptor.reasoning
+      : descriptor.reasoning ?? (isCodexBaseUrl(finalBaseUrl) && codexDefault
+        ? { effort: codexDefault }
+        : undefined)
   const catalogReasoningLevels =
     (explicitBaseUrlRuntimeContext?.catalogEntry?.modelDescriptorId === 'k3' ||
       explicitBaseUrlRuntimeContext?.routeId === 'openai') &&
@@ -1623,7 +1617,7 @@ export function getReasoningEffortForModel(model: string): ReasoningEffort | und
   const aliasConfig = Object.hasOwn(CODEX_ALIAS_MODELS, alias)
     ? CODEX_ALIAS_MODELS[alias]
     : undefined
-  return aliasConfig?.reasoningEffort
+  return aliasConfig?.reasoningEffort ?? getCodexModel(base)?.effort
 }
 
 export function supportsCodexReasoningEffort(model: string): boolean {

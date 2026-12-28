@@ -217,7 +217,7 @@ test('codex provider reads OPENAI_MODEL, not stale settings.model', async () => 
   expect(model).toBe('codexplan')
 })
 
-test('Codex runtime fallbacks use Sol and honor OPENAI_MODEL', async () => {
+test('Codex runtime fallbacks use Astra and honor OPENAI_MODEL', async () => {
   process.env.OPENCLAUDE_USE_OPENAI = '1'
   process.env.OPENAI_BASE_URL = 'https://chatgpt.com/backend-api/codex'
 
@@ -235,7 +235,7 @@ test('Codex runtime fallbacks use Sol and honor OPENAI_MODEL', async () => {
   ]
 
   for (const helper of helpers) {
-    expect(helper()).toBe('gpt-5.6-sol')
+    expect(helper()).toBe('gpt-6.3-astra')
   }
 
   process.env.OPENAI_MODEL = 'gpt-5.6-terra'

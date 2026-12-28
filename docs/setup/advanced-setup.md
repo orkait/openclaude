@@ -82,10 +82,16 @@ so OpenClaude suppresses selected effort on those requests. Set
 
 ### Codex via ChatGPT auth
 
-`codexplan` maps to GPT-5.6 Sol on the Codex backend with high reasoning.
+`codexplan` maps to GPT-6.3 Astra on the Codex backend with high reasoning.
+Use `/model` to select a specific model, including `gpt-6.3-astra`, `gpt-6.2-sol`,
+`gpt-6.1-terra` and `gpt-6-luna`. Availability depends on your
+[Codex plan and workspace](https://developers.openai.com/codex/models/).
 `codexspark` maps to GPT-5.3 Codex Spark for faster loops.
 
-Full Codex aliases such as `gpt-5.6-sol` also use the Codex backend when no
+With the OpenAI provider, bare GPT-6 IDs use the public API. Select a Codex
+profile to use those IDs with ChatGPT credentials instead.
+
+Legacy Codex aliases such as `gpt-5.6-sol` also use the Codex backend when no
 base URL is configured. To use the direct OpenAI API with those model names,
 set `OPENAI_BASE_URL=https://api.openai.com/v1` explicitly. The `[1m]` context
 tag preserves the same route, including when combined with a reasoning query.

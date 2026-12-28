@@ -523,10 +523,10 @@ test('resolveProviderRequest promotes [1m]-tagged Codex aliases identically to u
   }
 })
 
-test('resolveProviderRequest keeps the implicit Codex fallback on Sol with high reasoning', () => {
+test('resolveProviderRequest uses Astra with high reasoning for the implicit Codex fallback', () => {
   expect(resolveProviderRequest({ processEnv: {} })).toMatchObject({
     requestedModel: 'codexplan',
-    resolvedModel: 'gpt-5.6-sol',
+    resolvedModel: 'gpt-6.3-astra',
     transport: 'codex_responses',
     baseUrl: 'https://chatgpt.com/backend-api/codex',
     reasoning: { effort: 'high' },
@@ -560,7 +560,7 @@ test('resolveProviderRequest scopes GPT-5.6 alias effort defaults to the Codex t
   }
 
   const codexplan = resolveProviderRequest({ model: 'codexplan', processEnv })
-  expect(codexplan.resolvedModel).toBe('gpt-5.6-sol')
+  expect(codexplan.resolvedModel).toBe('gpt-6.3-astra')
   expect(codexplan.baseUrl).toBe('https://gateway.example/v1')
   expect(codexplan.transport).not.toBe('codex_responses')
   expect(codexplan.reasoning).toEqual({ effort: 'high' })

@@ -18,6 +18,7 @@ import { LoadingState } from '../../components/design-system/LoadingState.js'
 import { useCodexOAuthFlow } from '../../components/useCodexOAuthFlow.js'
 import { useTerminalSize } from '../../hooks/useTerminalSize.js'
 import { Box, Text } from '../../ink.js'
+import { CODEX_DEFAULT, CODEX_MODEL_OPTIONS } from '../../integrations/codexModels.js'
 import { probeRouteReadiness } from '../../integrations/discoveryService.js'
 import {
   getProviderPresetUiMetadata,
@@ -1216,13 +1217,14 @@ export function CodexCredentialStep({
     {
       label: 'codexplan',
       value: 'codexplan',
-      description: 'GPT-5.6 Sol with higher reasoning on the Codex backend',
+      description: `${CODEX_DEFAULT.label} with high reasoning on the Codex backend`,
     },
     {
       label: 'codexspark',
       value: 'codexspark',
       description: 'Faster Codex Spark tool loop profile',
     },
+    ...CODEX_MODEL_OPTIONS,
   ]
 
   return (
@@ -1230,14 +1232,14 @@ export function CodexCredentialStep({
       <Box flexDirection="column" gap={1}>
         <Text>
           Reuse your existing Codex credentials from{' '}
-          {credentials.sourceDescription} and save a model alias profile.
+          {credentials.sourceDescription} and save a model or alias.
         </Text>
         <Select
           options={options}
           defaultValue="codexplan"
           defaultFocusValue="codexplan"
           inlineDescriptions
-          visibleOptionCount={options.length}
+          visibleOptionCount={Math.min(8, options.length)}
           onChange={(value: string) => {
             const env = buildCodexProfileEnv({
               model: value,

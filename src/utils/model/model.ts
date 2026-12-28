@@ -8,6 +8,7 @@ import { DEFAULT_GEMINI_VERTEX_MODEL, getGeminiVertexModel } from '../geminiAuth
  */
 import { getConfiguredOpenAIModel } from '../../services/api/providerConfig.js'
 import { getMainLoopModelOverride } from '../../bootstrap/state.js'
+import { CODEX_DEFAULT, getCodexModel } from '../../integrations/codexModels.js'
 import {
   getSubscriptionType,
   isClaudeAISubscriber,
@@ -265,7 +266,7 @@ export function getDefaultOpusModel(): ModelName {
   }
   // Codex provider: use user-specified model or default
   if (getAPIProvider() === 'codex') {
-    return process.env.OPENAI_MODEL || 'gpt-5.6-sol'
+    return process.env.OPENAI_MODEL || CODEX_DEFAULT.id
   }
   // GitHub Copilot provider
   if (getAPIProvider() === 'github') {
@@ -319,7 +320,7 @@ export function getDefaultSonnetModel(): ModelName {
   }
   // Codex provider
   if (getAPIProvider() === 'codex') {
-    return process.env.OPENAI_MODEL || 'gpt-5.6-sol'
+    return process.env.OPENAI_MODEL || CODEX_DEFAULT.id
   }
   // GitHub Copilot provider
   if (getAPIProvider() === 'github') {
@@ -363,7 +364,7 @@ export function getDefaultHaikuModel(): ModelName {
   }
   // Codex provider
   if (getAPIProvider() === 'codex') {
-    return process.env.OPENAI_MODEL || 'gpt-5.6-sol'
+    return process.env.OPENAI_MODEL || CODEX_DEFAULT.id
   }
   // GitHub Copilot provider
   if (getAPIProvider() === 'github') {
@@ -483,7 +484,7 @@ export function getDefaultMainLoopModelSetting(): ModelName | ModelAlias {
   }
   // Codex provider: always use the configured Codex model
   if (getAPIProvider() === 'codex') {
-    return process.env.OPENAI_MODEL || 'gpt-5.6-sol'
+    return process.env.OPENAI_MODEL || CODEX_DEFAULT.id
   }
   // NVIDIA NIM uses OpenAI-compatible model ids. Keep this fallback aligned
   // with the route descriptor so headless sessions never send a Claude model.
@@ -715,7 +716,7 @@ export function renderModelSetting(setting: ModelName | ModelAlias): string {
   }
   // Handle Codex models - show actual model name + resolved model
   if (setting === 'codexplan') {
-    return 'codexplan (gpt-5.6-sol)'
+    return `codexplan (${CODEX_DEFAULT.id})`
   }
   if (setting === 'codexspark') {
     return 'codexspark (gpt-5.3-codex-spark)'
@@ -732,6 +733,8 @@ export function renderModelSetting(setting: ModelName | ModelAlias): string {
  * if the model is not recognized as a public model.
  */
 export function getPublicModelDisplayName(model: ModelName): string | null {
+  const codex = getCodexModel(model)
+  if (codex) return codex.label
   // For OpenAI-compatible/non-Anthropic providers, show the actual model name
   // instead of interpreting provider-specific defaults as Claude aliases.
   if (
@@ -975,7 +978,7 @@ export function parseUserSpecifiedModel(
   // silently shrink a `codexplan[1m]`/`codexspark[1m]` session back to the
   // model default.
   if (modelString === 'codexplan') {
-    return 'gpt-5.6-sol' + (has1mTag ? '[1m]' : '')
+    return CODEX_DEFAULT.id + (has1mTag ? '[1m]' : '')
   }
   if (modelString === 'codexspark') {
     return 'gpt-5.3-codex-spark' + (has1mTag ? '[1m]' : '')

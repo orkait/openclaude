@@ -52,6 +52,7 @@ import {
   type ProviderProfile as ProviderProfileStartup,
 } from './providerProfile.js'
 import { isCanonicalAimlapiInferenceBaseUrl } from '../integrations/aimlapi/config.js'
+import { getCodexModel } from '../integrations/codexModels.js'
 import { refreshStartupDiscoveryForRoute } from '../integrations/discoveryService.js'
 import {
   getCatalogEntriesForRoute,
@@ -439,7 +440,9 @@ function profileSupportsModel(profile: ProviderProfile, model: string): boolean 
   // Codex backend's.
   if (isCodexBaseUrl(profile.baseUrl)) {
     return (
-      isCodexAlias(normalizedModel) || isCodexEligibleGpt5Model(normalizedModel)
+      isCodexAlias(normalizedModel) ||
+      getCodexModel(normalizedModel) !== undefined ||
+      isCodexEligibleGpt5Model(normalizedModel)
     )
   }
 

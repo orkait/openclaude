@@ -31,7 +31,7 @@ describe('parseUserSpecifiedModel — codex alias 1M tag', () => {
   })
 
   test('the bare codex aliases resolve and carry no 1M tag', () => {
-    expect(parseUserSpecifiedModel('codexplan')).toBe('gpt-5.6-sol')
+    expect(parseUserSpecifiedModel('codexplan')).toBe('gpt-6.3-astra')
     expect(parseUserSpecifiedModel('codexspark')).toBe('gpt-5.3-codex-spark')
     expect(has1mContext(parseUserSpecifiedModel('codexplan'))).toBe(false)
     expect(has1mContext(parseUserSpecifiedModel('codexspark'))).toBe(false)
@@ -49,12 +49,12 @@ describe('parseUserSpecifiedModel — codex alias 1M tag', () => {
     expect(tagged.match(/\[1m]/gi)?.length).toBe(1)
   })
 
-  test('codexplan display identifies the Sol model', () => {
-    expect(renderModelSetting('codexplan')).toBe('codexplan (gpt-5.6-sol)')
+  test('codexplan display identifies the Astra model', () => {
+    expect(renderModelSetting('codexplan')).toBe('codexplan (gpt-6.3-astra)')
   })
 
   test('keeps codexplan as the provider request selection after runtime resolution', () => {
-    expect(getProviderRequestModel('codexplan', 'gpt-5.6-sol')).toBe(
+    expect(getProviderRequestModel('codexplan', 'gpt-6.3-astra')).toBe(
       'codexplan',
     )
     expect(getProviderRequestModel('gpt-5.6-sol', 'gpt-5.6-sol')).toBe(
@@ -64,12 +64,12 @@ describe('parseUserSpecifiedModel — codex alias 1M tag', () => {
       'gpt-5.6-terra',
     )
     expect(
-      getProviderRequestModel('codexplan?reasoning=medium', 'gpt-5.6-sol'),
+      getProviderRequestModel('codexplan?reasoning=medium', 'gpt-6.3-astra'),
     ).toBe('codexplan?reasoning=medium')
     expect(
       getProviderRequestModel(
         'codexplan?reasoning=medium',
-        'gpt-5.6-sol?reasoning=medium',
+        'gpt-6.3-astra?reasoning=medium',
       ),
     ).toBe('codexplan?reasoning=medium')
   })
