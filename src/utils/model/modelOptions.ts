@@ -1,6 +1,6 @@
 // biome-ignore-all assist/source/organizeImports: internal-only import markers must not be reordered
 import { getInitialMainLoopModel } from '../../bootstrap/state.js'
-import { CODEX_MODEL_OPTIONS } from '../../integrations/codexModels.js'
+import { codexModelOptions, liveCodexModels } from '../../integrations/codexModels.js'
 import { getCatalogEntriesForRoute } from '../../integrations/index.js'
 import {
   getTransportKindForRoute,
@@ -846,7 +846,7 @@ function getModelOptionsBase(fastMode = false): ModelOption[] {
   ) {
     const options = getCodexModelOptions()
     payg3pOptions.push(...(getAPIProvider() === 'codex'
-      ? mergeModelOptionsByNormalizedValue(CODEX_MODEL_OPTIONS, options)
+      ? mergeModelOptionsByNormalizedValue(codexModelOptions(), options)
       : options))
   }
 
@@ -1191,6 +1191,13 @@ export function getModelOptions(fastMode = false): ModelOption[] {
   const activeProfile = process.env.OPENCLAUDE_PROVIDER_PROFILE_ENV_APPLIED === '1'
     ? getActiveProviderProfile()
     : undefined
+  if (getAPIProvider() === 'codex' && liveCodexModels()) {
+    return filterModelOptionsByAllowlist([
+      getDefaultOptionForUser(fastMode),
+      ...codexModelOptions(),
+      ...(activeProfile ? getInactiveProviderProfileOptions(activeProfile.id) : []),
+    ])
+  }
   const configuredOptions = activeProfile
     ? getConfiguredProfileModelOptions(activeProfile)
     : []

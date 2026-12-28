@@ -18,7 +18,9 @@ import { LoadingState } from '../../components/design-system/LoadingState.js'
 import { useCodexOAuthFlow } from '../../components/useCodexOAuthFlow.js'
 import { useTerminalSize } from '../../hooks/useTerminalSize.js'
 import { Box, Text } from '../../ink.js'
-import { CODEX_DEFAULT, CODEX_MODEL_OPTIONS } from '../../integrations/codexModels.js'
+import { CODEX_DEFAULT, codexModelOptions } from '../../integrations/codexModels.js'
+import { refreshCodexModels } from '../../services/api/codexDiscovery.js'
+import { isEssentialTrafficOnly } from '../../utils/privacyLevel.js'
 import { probeRouteReadiness } from '../../integrations/discoveryService.js'
 import {
   getProviderPresetUiMetadata,
@@ -171,7 +173,7 @@ type Step =
       authMode: 'api-key' | 'access-token' | 'adc'
     }
   | { name: 'codex-oauth' }
-  | { name: 'codex-check' }
+  | { name: 'codex-check'; catalog?: Awaited<ReturnType<typeof refreshCodexModels>> }
 
 type CurrentProviderSummary = {
   providerLabel: string
@@ -1183,10 +1185,12 @@ function CodexOAuthStep({
 }
 
 export function CodexCredentialStep({
+  catalog,
   onSave,
   onBack,
   onCancel,
 }: {
+  catalog?: Awaited<ReturnType<typeof refreshCodexModels>>
   onSave: (profile: ProviderProfile, env: ProfileEnv) => void
   onBack: () => void
   onCancel: () => void
@@ -1224,7 +1228,7 @@ export function CodexCredentialStep({
       value: 'codexspark',
       description: 'Faster Codex Spark tool loop profile',
     },
-    ...CODEX_MODEL_OPTIONS,
+    ...(catalog?.options ?? codexModelOptions()),
   ]
 
   return (
@@ -1335,6 +1339,11 @@ export function ProviderWizard({
               })
             } else {
               setStep({ name: 'codex-check' })
+              if (!isEssentialTrafficOnly()) {
+                void refreshCodexModels().then(catalog =>
+                  setStep(current => current.name === 'codex-check' ? { ...current, catalog } : current),
+                )
+              }
             }
           }}
           onCancel={() => onDone()}
@@ -1778,6 +1787,7 @@ export function ProviderWizard({
     case 'codex-check':
       return (
         <CodexCredentialStep
+          catalog={step.catalog}
           onSave={(profile, env) => finishProfileSave(onDone, profile, env)}
           onBack={() => setStep({ name: 'choose' })}
           onCancel={() => onDone()}

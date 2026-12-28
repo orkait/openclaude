@@ -1,10 +1,9 @@
 import { randomUUID } from 'node:crypto'
+import { CODEX_PROTOCOL_VERSION } from '../../integrations/codexModels.js'
 import { getPromptId, getSessionId } from '../../bootstrap/state.js'
 import { getOpenClaudeUserAgent } from '../../utils/userAgent.js'
 
 const ORIGINATOR = 'openclaude'
-// The backend gates model availability on the Responses protocol version.
-const CODEX_PROTOCOL_VERSION = '0.180.0'
 const TURN_STATE = 'x-codex-turn-state'
 const installationId = randomUUID()
 
@@ -16,6 +15,16 @@ type CodexTurn = {
 }
 
 let currentTurn: CodexTurn | undefined
+
+export function codexAccountHeaders(accountId: string, accessToken: string) {
+  return {
+    Authorization: `Bearer ${accessToken}`,
+    'chatgpt-account-id': accountId,
+    'User-Agent': getOpenClaudeUserAgent(),
+    version: CODEX_PROTOCOL_VERSION,
+    originator: ORIGINATOR,
+  }
+}
 
 export function codexSession(accountId: string | undefined, accessToken: string, lite: boolean) {
   if (!accountId || !accessToken) throw new Error('Codex requires an access token and account ID')
@@ -38,16 +47,11 @@ export function codexSession(accountId: string | undefined, accessToken: string,
       ...identity, installation_id: installationId, window_id: windowId,
     }),
   }
-  const agent = getOpenClaudeUserAgent()
   const headers: Record<string, string> = {
     ...metadata,
+    ...codexAccountHeaders(accountId, accessToken),
     'Content-Type': 'application/json',
     Accept: 'text/event-stream',
-    Authorization: `Bearer ${accessToken}`,
-    'chatgpt-account-id': accountId,
-    'User-Agent': agent,
-    version: CODEX_PROTOCOL_VERSION,
-    originator: ORIGINATOR,
     'session-id': sessionId,
     'thread-id': sessionId,
     'x-client-request-id': sessionId,

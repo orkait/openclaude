@@ -643,7 +643,13 @@ export async function performCodexRequest(options: {
   // Anthropic transport.
   const plan = options.request.transport === 'chatgpt_plan'
   const codex = !plan && isCodexBaseUrl(options.request.baseUrl)
-  const lite = codex ? getCodexModel(options.request.resolvedModel) : undefined
+  let codexModel = codex ? getCodexModel(options.request.resolvedModel) : undefined
+  if (codex && !codexModel && !options.fetcher) {
+    const { discoverCodexModels } = await import('./codexDiscovery.js')
+    await discoverCodexModels(options.credentials)
+    codexModel = getCodexModel(options.request.resolvedModel)
+  }
+  const lite = codexModel?.lite ? codexModel : undefined
   const input = convertAnthropicMessagesToResponsesInput(options.params.messages)
   if (input.length === 0) {
     input.push({ type: 'message', role: 'user', content: [{ type: 'input_text', text: '' }] })
