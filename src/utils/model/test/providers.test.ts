@@ -54,6 +54,22 @@ async function importFreshProvidersModule() {
   return import(`../providers.js?ts=${Date.now()}-${Math.random()}`)
 }
 
+test('switching from Codex to a compatible gateway drops the Codex catalog', async () => {
+  clearProviderEnv()
+  process.env.OPENCLAUDE_USE_OPENAI = '1'
+  process.env.OPENAI_BASE_URL = 'https://chatgpt.com/backend-api/codex'
+  process.env.OPENAI_MODEL = 'codexplan'
+  const { getModelOptions } = await import('../modelOptions.js')
+  const values = () => getModelOptions().map(option => option.value)
+  const codex = values()
+  for (const model of ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna']) {
+    expect(codex.filter(value => value === model)).toHaveLength(1)
+  }
+  process.env.OPENAI_BASE_URL = 'https://gateway.example/v1'
+  process.env.OPENAI_MODEL = 'custom-model'
+  expect(values()).not.toContain('gpt-6.3-astra')
+})
+
 function clearProviderEnv(): void {
   delete process.env.OPENCLAUDE_USE_GEMINI
   delete process.env.OPENCLAUDE_USE_GITHUB

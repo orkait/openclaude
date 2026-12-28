@@ -263,9 +263,61 @@ describe('Codex provider config', () => {
 
     const resolved = resolveProviderRequest({ model: 'codexplan' })
     expect(resolved.transport).toBe('codex_responses')
-    expect(resolved.resolvedModel).toBe('gpt-5.6-sol')
+    expect(resolved.resolvedModel).toBe('gpt-6.3-astra')
     expect(resolved.reasoning).toEqual({ effort: 'high' })
     expect(resolved.baseUrl).toBe('https://chatgpt.com/backend-api/codex')
+  })
+
+  test.each([
+    'gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-terra',
+    'gpt-6.1-sol', 'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-luna',
+  ])('routes %s through Codex and honors explicit effort', async model => {
+    const { resolveProviderRequest, supportsCodexReasoningEffort } =
+      await importFreshProviderConfigModule()
+    expect(supportsCodexReasoningEffort(model)).toBe(true)
+    expect(resolveProviderRequest({
+      model: model + '?reasoning=high',
+      processEnv: {},
+    })).toMatchObject({
+      resolvedModel: model,
+      transport: 'codex_responses',
+      baseUrl: 'https://chatgpt.com/backend-api/codex',
+      reasoning: { effort: 'high' },
+    })
+  })
+
+  test('preserves plan effort after the CLI expands the alias', async () => {
+    const { resolveProviderRequest } = await importFreshProviderConfigModule()
+    const processEnv = { OPENAI_MODEL: 'codexplan' }
+    const model = 'gpt-6.3-astra'
+    expect(resolveProviderRequest({ model, processEnv }).reasoning)
+      .toEqual({ effort: 'high' })
+    expect(resolveProviderRequest({ model: model + '?reasoning=low', processEnv }).reasoning)
+      .toEqual({ effort: 'low' })
+  })
+
+  test('uses model defaults for direct Codex selections', async () => {
+    const { resolveProviderRequest } = await importFreshProviderConfigModule()
+    const baseUrl = 'https://chatgpt.com/backend-api/codex'
+    expect(resolveProviderRequest({ model: 'gpt-6.3-astra', baseUrl }).reasoning)
+      .toEqual({ effort: 'medium' })
+    expect(resolveProviderRequest({ model: 'gpt-6.2-sol', baseUrl }).reasoning)
+      .toEqual({ effort: 'low' })
+  })
+
+  test('keeps a GPT-6 pin on its explicit compatible endpoint', async () => {
+    const { resolveProviderRequest } = await importFreshProviderConfigModule()
+    const baseUrl = 'http://127.0.0.1:8080/v1'
+    expect(resolveProviderRequest({
+      model: 'gpt-6.2-sol',
+      baseUrl,
+      processEnv: {},
+    })).toMatchObject({
+      resolvedModel: 'gpt-6.2-sol',
+      transport: 'chat_completions',
+      baseUrl,
+      reasoning: undefined,
+    })
   })
 
   test('resolves codexspark alias to Codex transport with Codex base URL', async () => {
@@ -289,7 +341,7 @@ describe('Codex provider config', () => {
 
     expect(resolved.transport).toBe('chat_completions')
     expect(resolved.baseUrl).toBe('http://127.0.0.1:8080/v1')
-    expect(resolved.resolvedModel).toBe('gpt-5.6-sol')
+    expect(resolved.resolvedModel).toBe('gpt-6.3-astra')
     expect(resolved.reasoning).toEqual({ effort: 'high' })
   })
 
@@ -337,7 +389,7 @@ describe('Codex provider config', () => {
     const resolved = resolveProviderRequest()
     expect(resolved.transport).toBe('codex_responses')
     expect(resolved.baseUrl).toBe('https://chatgpt.com/backend-api/codex')
-    expect(resolved.resolvedModel).toBe('gpt-5.6-sol')
+    expect(resolved.resolvedModel).toBe('gpt-6.3-astra')
   })
 
   test('does not override custom base URL for codexplan (e.g., local provider)', async () => {

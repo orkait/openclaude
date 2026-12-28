@@ -235,7 +235,7 @@ test('Codex runtime fallbacks use Sol and honor OPENAI_MODEL', async () => {
   ]
 
   for (const helper of helpers) {
-    expect(helper()).toBe('gpt-5.6-sol')
+    expect(helper()).toBe('gpt-6.3-astra')
   }
 
   process.env.OPENAI_MODEL = 'gpt-5.6-terra'

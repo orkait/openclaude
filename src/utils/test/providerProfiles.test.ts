@@ -3849,7 +3849,7 @@ describe('applyActiveProviderProfileFromConfig', () => {
     },
   )
 
-  test('uses saved Codex /model choice when rehydrating the Codex OAuth profile', async () => {
+  test.each(['gpt-5.6-terra', 'gpt-6.2-sol'])('restores saved Codex choice %s on startup', async model => {
     // Regression: the Codex OAuth profile is created with a single
     // `codexplan` model entry, so profileSupportsModel rejected any other
     // Codex model saved via /model (e.g. gpt-5.6-terra) and the next startup
@@ -3860,7 +3860,7 @@ describe('applyActiveProviderProfileFromConfig', () => {
       applyActiveProviderProfileFromConfig,
       getProviderProfiles,
     } = await importFreshProviderProfileModules()
-    _setSavedModelOverrideForTesting('gpt-5.6-terra')
+    _setSavedModelOverrideForTesting(model)
     const activeProfile = buildProfile({
       id: 'saved_codex',
       provider: 'openai',
@@ -3877,7 +3877,7 @@ describe('applyActiveProviderProfileFromConfig', () => {
     expect(process.env.OPENAI_BASE_URL).toBe(
       'https://chatgpt.com/backend-api/codex',
     )
-    expect(process.env.OPENAI_MODEL).toBe('gpt-5.6-terra')
+    expect(process.env.OPENAI_MODEL).toBe(model)
     // The profile's configured model list is never mutated by /model.
     const saved = getProviderProfiles({
       providerProfiles: [activeProfile],

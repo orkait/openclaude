@@ -117,7 +117,7 @@ describe('providerConfig — Codex alias lookup is prototype-safe', () => {
     })
     expect(request).toMatchObject({
       requestedModel: 'codexplan?reasoning=medium',
-      resolvedModel: 'gpt-5.6-sol',
+      resolvedModel: 'gpt-6.3-astra',
       transport: 'codex_responses',
       baseUrl: 'https://chatgpt.com/backend-api/codex',
       reasoning: { effort: 'medium' },
@@ -129,6 +129,6 @@ describe('providerConfig — Codex alias lookup is prototype-safe', () => {
       model: 'codexplan',
       processEnv: {},
     })
-    expect(resolvedModel).toBe('gpt-5.6-sol')
+    expect(resolvedModel).toBe('gpt-6.3-astra')
   })
 })

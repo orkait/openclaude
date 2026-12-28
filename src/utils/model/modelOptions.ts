@@ -1,5 +1,6 @@
 // biome-ignore-all assist/source/organizeImports: internal-only import markers must not be reordered
 import { getInitialMainLoopModel } from '../../bootstrap/state.js'
+import { CODEX_MODEL_OPTIONS } from '../../integrations/codexModels.js'
 import { getCatalogEntriesForRoute } from '../../integrations/index.js'
 import {
   getTransportKindForRoute,
@@ -843,7 +844,10 @@ function getModelOptionsBase(fastMode = false): ModelOption[] {
     (!profileEnvApplied &&
       (getAPIProvider() === 'openai' || getAPIProvider() === 'codex'))
   ) {
-    payg3pOptions.push(...getCodexModelOptions())
+    const options = getCodexModelOptions()
+    payg3pOptions.push(...(getAPIProvider() === 'codex'
+      ? mergeModelOptionsByNormalizedValue(CODEX_MODEL_OPTIONS, options)
+      : options))
   }
 
   const customSonnet = getCustomSonnetOption()
