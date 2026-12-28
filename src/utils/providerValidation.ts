@@ -290,7 +290,7 @@ function getRuntimeValidationTarget(
   // directly so startup validates the dedicated credential, including a noncanonical
   // dedicated base URL, instead of returning early for an unset OpenAI mode.
   const activeRouteId = resolveActiveRouteIdFromEnv(env)
-  if (activeRouteId === 'concentrate' || activeRouteId === 'api-route') {
+  if (activeRouteId === 'concentrate' || activeRouteId === 'api-route' || activeRouteId === 'cline') {
     return validationTargets.find(target => target.descriptor.id === activeRouteId)
   }
 

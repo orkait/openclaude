@@ -209,7 +209,8 @@ function resolveProfileCompatibility(provider: string): {
 
 function isClinePassProfile(profile: ProviderProfile): boolean {
   const { route } = resolveProfileCompatibility(profile.provider)
-  return route.routeId === 'clinepass' || isClinePassBaseUrl(profile.baseUrl)
+  return route.routeId === 'clinepass' ||
+    (route.routeId !== 'cline' && isClinePassBaseUrl(profile.baseUrl))
 }
 
 function isApismartProfile(profile: ProviderProfile): boolean {
@@ -352,7 +353,8 @@ export function resolveProfileCapabilityRouteId(
   baseUrl?: string,
 ): string {
   const providerRouteId = resolveProfileRoute(provider).routeId
-  if (providerRouteId === 'custom-anthropic') {
+  if (providerRouteId === 'custom-anthropic' ||
+    (providerRouteId === 'cline' && isClinePassBaseUrl(baseUrl))) {
     return providerRouteId
   }
 

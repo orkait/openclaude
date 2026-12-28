@@ -405,6 +405,26 @@ function buildOllamaProfile(
   })
 }
 
+test('a saved Cline subscription keeps OAuth at startup on the shared ClinePass host', async () => {
+  const { applyActiveProviderProfileFromConfig } = await importFreshProviderProfileModules()
+  const { getProviderValidationError } = await import('../providerValidation.js')
+  const { resolveProfileCapabilityRouteId } = await import('../providerProfiles.js')
+  const profile = buildProfile({
+    id: 'saved_cline',
+    provider: 'cline',
+    baseUrl: 'https://api.cline.bot/api/v1',
+    model: 'cline-pass/glm-5.2',
+    apiKey: '',
+  })
+  applyActiveProviderProfileFromConfig({
+    providerProfiles: [profile],
+    activeProviderProfileId: profile.id,
+  })
+  expect(process.env.OPENCLAUDE_PROVIDER_ROUTE_ID).toBe('cline')
+  expect(await getProviderValidationError(process.env)).toBeNull()
+  expect(resolveProfileCapabilityRouteId(profile.provider, profile.baseUrl)).toBe('cline')
+})
+
 test('reuses identical Cline profiles and keeps distinct model pins', async () => {
   const { addProviderProfile, getProviderProfiles } =
     await importFreshProviderProfileModules()
