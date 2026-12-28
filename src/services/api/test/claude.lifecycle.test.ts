@@ -1005,7 +1005,7 @@ describeLifecycle('Claude API lifecycle tracking', () => {
       signal: new AbortController().signal,
       options: {
         ...makeOptions(queryLifecycle),
-        model: 'gpt-5.6-sol',
+        model: 'gpt-6.3-astra',
         requestModel: 'codexplan',
       },
     })
@@ -1014,7 +1014,7 @@ describeLifecycle('Claude API lifecycle tracking', () => {
       // Drain the stream before asserting its request.
     }
 
-    expect(requestBody?.model).toBe('gpt-5.6-sol')
+    expect(requestBody?.model).toBe('gpt-6.3-astra')
     expect(requestBody?.reasoning_effort).toBe('high')
   })
 

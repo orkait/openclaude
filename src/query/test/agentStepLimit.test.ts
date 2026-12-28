@@ -2,6 +2,7 @@ type QueryEvent = ReturnType<typeof query> extends AsyncGenerator<infer Event> ?
 import { describe, expect, spyOn, test } from 'bun:test'
 import { PassThrough } from 'node:stream'
 import { snapshotEnv } from '../../test/envSnapshot.js'
+import { CODEX_DEFAULT } from '../../integrations/codexModels.js'
 import { createToolFixture } from '../../test/toolFixtures.js'
 import { REAL_PROVIDER_TEST_CHILD_ENV, REAL_PROVIDER_TEST_TIMEOUT_MS, runTestFileWithRealProviders } from '../../test/providerModuleIsolation.js'
 import { createElement } from 'react'
@@ -218,7 +219,7 @@ function makeAliasParent(callModel: QueryDeps['callModel']): QueryParams {
   delete params.toolUseContext.agentId
   const appState = params.toolUseContext.getAppState()
   params.toolUseContext.getAppState = () => ({ ...appState, mainLoopModel: 'codexplan' })
-  params.toolUseContext.options.mainLoopModel = 'gpt-5.6-sol'
+  params.toolUseContext.options.mainLoopModel = CODEX_DEFAULT.id
   params.toolUseContext.readFileState = createFileStateCacheWithSizeLimit(10)
   params.toolUseContext.setAppState = () => {}
   return params
@@ -319,7 +320,7 @@ describe('fork request selection at context boundaries', () => {
       if (pending) await sideQuestion.runSideQuestion({ question: 'what happened?', cacheSafeParams: await pending })
       await completed.promise
       expect(requests).toEqual(['codexplan'])
-      expect(budgets).toEqual(['gpt-5.6-sol'])
+      expect(budgets).toEqual([CODEX_DEFAULT.id])
       expect(gatewayEffort(requests[0]!)).toBe('high')
     } finally {
       clearTimeout(deadline)
@@ -703,8 +704,8 @@ describe('fork request selection at context boundaries', () => {
       const expected = choice === 'ambient' ? 'codexplan' : 'gpt-4o'
       expect(requests).toEqual(interval === 'tool' ? ['gpt-4o', expected] : [expected])
       expect(budgets).toEqual(interval === 'tool'
-        ? ['gpt-4o', choice === 'ambient' ? 'gpt-5.6-sol' : 'gpt-4o']
-        : [choice === 'ambient' ? 'gpt-5.6-sol' : 'gpt-4o'])
+        ? ['gpt-4o', choice === 'ambient' ? CODEX_DEFAULT.id : 'gpt-4o']
+        : [choice === 'ambient' ? CODEX_DEFAULT.id : 'gpt-4o'])
       expect(gatewayEffort(requests.at(-1)!)).toBe(choice === 'ambient' ? 'high' : undefined)
     } finally {
       releaseTranscript.resolve()
@@ -758,7 +759,7 @@ describe('fork request selection at context boundaries', () => {
       expect(requests.map(gatewayEffort)).toEqual(['high', 'high', 'high', 'high'])
       params.toolUseContext.options = { ...params.toolUseContext.options }
       await drain({ ...params, toolUseContext: createSubagentContext(params.toolUseContext) })
-      expect(requests.at(-1)).toBe('gpt-5.6-sol')
+      expect(requests.at(-1)).toBe(CODEX_DEFAULT.id)
     } finally {
       releaseHook.resolve()
       await hookWork
@@ -821,7 +822,7 @@ describe('fork request selection at context boundaries', () => {
       providerId = 'provider-b'
       const nested = createSubagentContext(latestContext)
       const expected = fixed ? inherited : 'codexplan'
-      expect(nested.options.mainLoopModel).toBe(fixed ? route! : 'gpt-5.6-sol')
+      expect(nested.options.mainLoopModel).toBe(fixed ? route! : CODEX_DEFAULT.id)
       requests.length = 0
       useTool = true
       await drain({ ...params, toolUseContext: nested })
@@ -830,12 +831,12 @@ describe('fork request selection at context boundaries', () => {
 
       // An explicit same-concrete-model choice still wins after both transitions.
       const explicit = createSubagentContext(latestContext, {
-        options: { ...latestContext.options, mainLoopModel: 'gpt-5.6-sol', providerOverride: undefined },
+        options: { ...latestContext.options, mainLoopModel: CODEX_DEFAULT.id, providerOverride: undefined },
       })
       requests.length = 0
       useTool = true
       await drain({ ...params, toolUseContext: explicit })
-      expect(requests).toEqual(['gpt-5.6-sol', 'gpt-5.6-sol'])
+      expect(requests).toEqual([CODEX_DEFAULT.id, CODEX_DEFAULT.id])
     } finally {
       activeProvider.mockRestore()
       allowlist.mockRestore()
@@ -854,9 +855,9 @@ describe('fork request selection at context boundaries', () => {
       DISABLE_COMPACT: '1',
     }
     const restoreEnv = snapshotEnv(Object.keys(environment))
-    const previousCap = getSessionContextWindowOverride('gpt-5.6-sol')
+    const previousCap = getSessionContextWindowOverride(CODEX_DEFAULT.id)
     Object.assign(process.env, environment)
-    clearSessionContextWindowOverride('gpt-5.6-sol')
+    clearSessionContextWindowOverride(CODEX_DEFAULT.id)
     try {
       const requests: string[] = []
       const params = makeAliasParent(async function* ({ options }) {
@@ -867,7 +868,7 @@ describe('fork request selection at context boundaries', () => {
       let child = createSubagentContext(params.toolUseContext)
       if (source === 'nested') child = createSubagentContext(child)
       const prior = createAssistantMessage({ content: 'earlier provider reply' })
-      prior.message.model = 'gpt-5.6-sol'
+      prior.message.model = CODEX_DEFAULT.id
       prior.message.usage = { ...prior.message.usage, input_tokens: 150000,
         output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }
       const fork = { ...params, toolUseContext: child, querySource: 'side_question' as const,
@@ -878,13 +879,13 @@ describe('fork request selection at context boundaries', () => {
       expect(requests).toEqual(['codexplan'])
       expect(gatewayEffort(requests[0]!)).toBe('high')
 
-      setSessionContextWindowOverride('gpt-5.6-sol', 60000)
+      setSessionContextWindowOverride(CODEX_DEFAULT.id, 60000)
       prior.message.usage.input_tokens = 90000
       requests.length = 0
       expect((await drain(fork)).returned.reason).toBe('blocking_limit')
       expect(requests).toEqual([])
 
-      clearSessionContextWindowOverride('gpt-5.6-sol')
+      clearSessionContextWindowOverride(CODEX_DEFAULT.id)
       delete process.env.DISABLE_AUTO_COMPACT
       delete process.env.DISABLE_COMPACT
       expect(isAutoCompactEnabled()).toBe(true)
@@ -899,8 +900,8 @@ describe('fork request selection at context boundaries', () => {
       await drain(fork)
       expect(compact).toBe(false)
     } finally {
-      clearSessionContextWindowOverride('gpt-5.6-sol')
-      if (previousCap !== undefined) setSessionContextWindowOverride('gpt-5.6-sol', previousCap)
+      clearSessionContextWindowOverride(CODEX_DEFAULT.id)
+      if (previousCap !== undefined) setSessionContextWindowOverride(CODEX_DEFAULT.id, previousCap)
       restoreEnv()
     }
   })
@@ -924,15 +925,15 @@ describe('fork request selection at context boundaries', () => {
     // be reconstructed from the root's codexplan setting.
     await drain({ ...params, toolUseContext: createSubagentContext(explicit) })
     await drain({ ...params, toolUseContext: explicit })
-    expect(requests).toEqual(['codexplan', 'gpt-5.6-sol', 'gpt-5.6-sol'])
+    expect(requests).toEqual(['codexplan', CODEX_DEFAULT.id, CODEX_DEFAULT.id])
     expect(gatewayEffort(requests[1]!)).toBeUndefined()
 
     // A skill can replace options after the fork has inherited a selection.
     // The query must invalidate that request even for the same concrete model.
     const skill = createSubagentContext(params.toolUseContext)
-    skill.options = { ...skill.options, mainLoopModel: 'gpt-5.6-sol' }
+    skill.options = { ...skill.options, mainLoopModel: CODEX_DEFAULT.id }
     await drain({ ...params, toolUseContext: skill })
-    expect(requests.at(-1)).toBe('gpt-5.6-sol')
+    expect(requests.at(-1)).toBe(CODEX_DEFAULT.id)
 
     // A fresh fixed-provider root must not adopt the ambient codexplan setting.
     const fixed = { ...params.toolUseContext, options: {
@@ -1011,11 +1012,11 @@ describe('fork request selection at context boundaries', () => {
 
   test.each([
     { selected: 'codexplan', route: undefined, current: 'codexplan', request: 'codexplan', effort: 'high' },
-    { selected: 'codexplan', route: 'gpt-5.6-sol', current: 'codexplan', request: 'gpt-5.6-sol', effort: undefined },
+    { selected: 'codexplan', route: CODEX_DEFAULT.id, current: 'codexplan', request: CODEX_DEFAULT.id, effort: undefined },
     { selected: 'codexplan', route: 'gpt-5.6-sol?reasoning=low', current: 'codexplan', request: 'gpt-5.6-sol?reasoning=low', effort: 'low' },
     { selected: 'codexplan', route: 'gpt-4o', current: 'codexplan', request: 'gpt-4o', effort: undefined },
-    { selected: 'codexplan', route: undefined, current: 'gpt-5.6-sol', request: 'gpt-5.6-sol', effort: undefined },
-    { selected: 'gpt-5.6-sol', route: undefined, current: 'codexplan', request: 'codexplan', effort: 'high' },
+    { selected: 'codexplan', route: undefined, current: CODEX_DEFAULT.id, request: CODEX_DEFAULT.id, effort: undefined },
+    { selected: CODEX_DEFAULT.id, route: undefined, current: 'codexplan', request: 'codexplan', effort: 'high' },
     { selected: 'codexplan', route: 'provider-a-only', current: 'codexplan', request: 'codexplan', effort: 'high', switchProvider: true },
     { selected: 'codexplan', route: 'provider-a-only', current: 'codexplan', request: 'codexplan', effort: 'high', switchProvider: true, sdk: true },
     { selected: 'codexplan', route: 'gpt-5.6-sol?reasoning=low', current: 'codexplan', request: 'gpt-5.6-sol?reasoning=low', effort: 'low', sdk: true },
@@ -1088,7 +1089,7 @@ describe('fork request selection at context boundaries', () => {
       }
       expect(requests).toEqual([route ?? selected, request])
       expect(gatewayEffort(requests[1]!)).toBe(effort)
-      expect(runtimeModels).toEqual([request === 'codexplan' ? 'gpt-5.6-sol' : request])
+      expect(runtimeModels).toEqual([request === 'codexplan' ? CODEX_DEFAULT.id : request])
     } finally {
       activeProvider.mockRestore()
       clearTimeout(deadline)
@@ -1171,7 +1172,7 @@ describe('agent step limits', () => {
   })
 
   test.each([
-    { route: 'gpt-5.6-sol', requestModel: 'gpt-5.6-sol', effort: undefined },
+    { route: CODEX_DEFAULT.id, requestModel: CODEX_DEFAULT.id, effort: undefined },
     { route: 'gpt-5.6-sol?reasoning=low', requestModel: 'gpt-5.6-sol?reasoning=low', effort: 'low' },
     { route: undefined, requestModel: 'codexplan', effort: 'high' },
   ])('cache-sharing forks preserve parent request selection: $requestModel', async ({ route, requestModel, effort }) => {
@@ -1205,9 +1206,9 @@ describe('agent step limits', () => {
           smartRouting: { enabled: true, simpleModel: route, strongModel: route },
         } : {},
       })
-      params.toolUseContext.options.mainLoopModel = 'gpt-5.6-sol'
+      params.toolUseContext.options.mainLoopModel = CODEX_DEFAULT.id
       params.toolUseContext.readFileState = createFileStateCacheWithSizeLimit(10)
-      const expected = { model: route ?? 'gpt-5.6-sol', requestModel, effort }
+      const expected = { model: route ?? CODEX_DEFAULT.id, requestModel, effort }
 
       // Execute the parent: a resolved model name alone cannot prove which
       // request selection it used. Retain the original context across query's clones.
@@ -1221,13 +1222,13 @@ describe('agent step limits', () => {
         await drain({ ...params, toolUseContext: fork })
         expect(requests).toEqual([expected, expected])
       }
-      expect(parentOptions.mainLoopModel).toBe(route ?? 'gpt-5.6-sol')
+      expect(parentOptions.mainLoopModel).toBe(route ?? CODEX_DEFAULT.id)
       expect(getRoutingTally().simple + getRoutingTally().strong).toBe(route ? 1 : 0)
 
       // Explicit agent options and a skill's spread-context override must win,
       // even when the requested runtime model equals the parent's resolved alias.
       for (const kind of ['agent', 'skill', 'in-place'] as const) {
-        const options = { ...parentOptions, mainLoopModel: 'gpt-5.6-sol' }
+        const options = { ...parentOptions, mainLoopModel: CODEX_DEFAULT.id }
         const source = kind === 'skill'
           ? { ...params.toolUseContext, options }
           : params.toolUseContext
@@ -1235,7 +1236,7 @@ describe('agent step limits', () => {
         const overridden = createSubagentContext(source, kind === 'agent' ? { options } : undefined)
         requests.length = 0
         await drain({ ...params, toolUseContext: overridden })
-        const model = kind === 'in-place' ? 'gpt-4o' : 'gpt-5.6-sol'
+        const model = kind === 'in-place' ? 'gpt-4o' : CODEX_DEFAULT.id
         expect(requests).toEqual([
           { model, requestModel: model, effort: undefined },
           { model, requestModel: model, effort: undefined },
