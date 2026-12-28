@@ -28,7 +28,46 @@ function gptModel(
   })
 }
 
+// These limits are for the OpenAI API. A matching name on a gateway or
+// subscription route does not establish that deployment's limits.
+function apiReasoningModel(id: string, label: string, contextWindow = 1_050_000) {
+  return defineModel({
+    ...gptModel(id, label, contextWindow, 128_000),
+    classification: ['chat', 'vision', 'coding', 'reasoning'],
+    capabilities: {
+      ...gptCapabilities,
+      supportsReasoning: true,
+      supportsJsonMode: !id.endsWith('-pro'),
+    },
+    runtimeMetadataScope: 'catalog',
+  })
+}
+
+export const gpt6Models = [
+  apiReasoningModel('gpt-6.3-astra', 'GPT-6.3 Astra'),
+  apiReasoningModel('gpt-6.2-sol', 'GPT-6.2 Sol'),
+  apiReasoningModel('gpt-6.1-terra', 'GPT-6.1 Terra'),
+  apiReasoningModel('gpt-6-luna', 'GPT-6 Luna'),
+  apiReasoningModel('gpt-6.2-astra', 'GPT-6.2 Astra'),
+  apiReasoningModel('gpt-6-astra', 'GPT-6 Astra'),
+  apiReasoningModel('gpt-6.1-sol', 'GPT-6.1 Sol'),
+  apiReasoningModel('gpt-6-sol', 'GPT-6 Sol'),
+]
+
 export default [
+  ...gpt6Models,
+  apiReasoningModel('gpt-5.4-pro', 'GPT-5.4 Pro'),
+  apiReasoningModel('gpt-5.2', 'GPT-5.2', 400_000),
+  apiReasoningModel('gpt-5.2-pro', 'GPT-5.2 Pro', 400_000),
+  // gpt-5.6 (sol/terra/luna) reject /v1/chat/completions when function tools
+  // are combined with reasoning_effort — they must use /v1/responses. The
+  // openai-vendor catalog carries their reasoning metadata; the responses
+  // routing is handled by modelRequiresResponsesApi in providerConfig.
+  // Context: same conservative Codex 272k input cap as gpt-5.5 below (see
+  // that comment), despite the 1.05M API descriptor value.
+  gptModel('gpt-5.6-sol', 'GPT-5.6 Sol', 272_000, 128_000),
+  gptModel('gpt-5.6-terra', 'GPT-5.6 Terra', 272_000, 128_000),
+  gptModel('gpt-5.6-luna', 'GPT-5.6 Luna', 272_000, 128_000),
   // gpt-5.5 via Codex transport caps at ~272k effective input tokens; the
   // 1.05M API descriptor value caused /context to under-report usage and
   // auto-compact to fire too late, yielding 500 "input exceeds the context

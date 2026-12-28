@@ -1,4 +1,5 @@
 // biome-ignore-all assist/source/organizeImports: internal-only import markers must not be reordered
+import { feature } from 'bun:bundle';
 import { Box, Text } from '../ink.js';
 import * as React from 'react';
 import { getLargeMemoryFiles, MAX_MEMORY_CHARACTER_COUNT, type MemoryFileInfo } from './claudemd.js';
@@ -13,9 +14,9 @@ import { getAgentDescriptionsTotalTokens, AGENT_DESCRIPTIONS_THRESHOLD } from '.
 import { isSupportedJetBrainsTerminal, toIDEDisplayName, getTerminalIdeType } from './ide.js';
 import { isJetBrainsPluginInstalledCachedSync } from './jetbrains.js';
 import type { LocalModelContextWarning } from './statusNoticeLocalModel.js';
-import type { PermissionMode } from './permissions/PermissionMode.js';
-import { modelSupportsAutoMode } from './betas.js';
-import { getAPIProvider } from './model/providers.js';
+import { isDangerousPermissionMode, type PermissionMode } from './permissions/PermissionMode.js';
+import { getAutoModeEndpointTrust, modelSupportsAutoMode } from './betas.js';
+import { getAPIProvider, isFirstPartyAnthropicBaseUrl } from './model/providers.js';
 import { logForDebugging } from './debug.js';
 
 // Types
@@ -245,13 +246,16 @@ const localModelContextLoadNotice: StatusNoticeDefinition = {
   }
 };
 
-// Permissive permission modes (acceptEdits, bypassPermissions, auto) suppress
-// the per-tool consent prompt that normally gives the user a moment to inspect
-// what the model is about to do. On first-party Claude, the AI safety
-// classifier (gated by `modelSupportsAutoMode`) is the backstop that catches
-// PI-driven dangerous calls in that consent-free path. For 3P providers the
-// classifier never runs (betas.ts:166), so users get the consent shortcut
-// without the safety net — silently. See issue #244 finding 1.
+const autoModeStateModule = feature('TRANSCRIPT_CLASSIFIER')
+  ? require('./permissions/autoModeState.js') as typeof import('./permissions/autoModeState.js')
+  : null;
+
+function usesAutoModeClassifier(mode: PermissionMode | undefined): boolean {
+  return mode === 'auto' || (mode === 'plan' && (autoModeStateModule?.isAutoModeActive() ?? false));
+}
+
+// A custom classifier can approve tool calls without user confirmation.
+// Other permissive modes still need the original missing-classifier warning.
 const PERMISSIVE_MODES_REQUIRING_CLASSIFIER: ReadonlyArray<PermissionMode> = [
   'acceptEdits',
   'bypassPermissions',
@@ -261,15 +265,17 @@ const thirdPartyPermissiveModeNotice: StatusNoticeDefinition = {
   type: 'warning',
   isActive: ctx => {
     const mode = ctx.permissionMode;
+    if (usesAutoModeClassifier(mode)) return getAutoModeEndpointTrust() === true;
     if (!mode || !PERMISSIVE_MODES_REQUIRING_CLASSIFIER.includes(mode)) {
       return false;
     }
+    if (getAutoModeEndpointTrust()) return true;
     // If the active model supports the AI classifier the safety net is in place,
     // so suppress the notice even on 3P. Treat unknown model as classifier-off.
     if (ctx.mainLoopModel && modelSupportsAutoMode(ctx.mainLoopModel)) {
       return false;
     }
-    return getAPIProvider() !== 'firstParty';
+    return getAPIProvider() !== 'firstParty' || !isFirstPartyAnthropicBaseUrl();
   },
   render: ctx => {
     const mode = ctx.permissionMode;
@@ -278,37 +284,60 @@ const thirdPartyPermissiveModeNotice: StatusNoticeDefinition = {
           <Text bold>{mode}</Text> mode is active on a third-party provider.
         </Text>
         <Text dimColor>
-          Tool calls run without the AI safety classifier. Inspect tool calls manually,
-          especially when working with untrusted code.
+          {usesAutoModeClassifier(mode)
+            ? 'Your endpoint reviews tool calls and may approve unsafe actions. Use an isolated environment.'
+            : 'Tool calls run without the AI safety classifier. Inspect tool calls manually, especially when working with untrusted code.'}
         </Text>
       </WarningNoticeRow>;
   }
 };
-// `--dangerously-skip-permissions` (a.k.a. bypassPermissions) auto-approves
-// every tool call. On first-party builds an employee-only sandbox check
-// (Docker/Bubblewrap + no internet) gates this flag; external users skip the
-// check entirely (setup.ts), so the flag is effectively "run any command with
-// no review". Warn loudly. Detection reads from process.argv so the notice
-// fires from the first frame, before any AppState mode change propagates.
-// See issue #244 finding 2.
-function hasDangerouslySkipPermissionsArg(): boolean {
-  return process.argv.includes('--dangerously-skip-permissions');
+// `--dangerously-skip-permissions` (a.k.a. bypassPermissions) and `fullAccess`
+// suppress the normal per-tool consent prompt, but they differ in what
+// guardrails remain:
+//
+// - bypassPermissions still honors deny rules, user-interaction prompts,
+//   content-specific ask rules, and safety-check guardrails (e.g. .git/,
+//   .claude/, shell configs).
+// - fullAccess skips those safety-check prompts too and is the stronger bypass.
+//
+// The SDK also accepts the kebab-case `full-access` alias and normalizes it to
+// the internal camelCase mode, but a context may carry the external spelling
+// directly. Treat both spellings as the stronger bypass so the warning does not
+// accidentally downgrade to the weaker message.
+//
+// On first-party builds an employee-only sandbox check (Docker/Bubblewrap + no
+// internet) gates these modes; external users skip the check entirely
+// (setup.ts), so they are effectively "run any command with no review". Warn
+// loudly. Commander resolves `--dangerously-skip-permissions` (and its `--yolo`
+// alias) into the permission mode during startup, while `fullAccess` can be set
+// via `--permission-mode` or settings, so this notice keys off the resolved
+// `ctx.permissionMode` rather than re-scanning raw argv. That keeps it
+// authoritative and avoids re-implementing commander's option arity / `--`
+// semantics. See issue #244 finding 2.
+function isDangerousMode(mode: PermissionMode | undefined): boolean {
+  return isDangerousPermissionMode(mode) || (mode as string) === 'full-access'
+}
+function isFullAccessMode(mode: PermissionMode | undefined): boolean {
+  return mode === 'fullAccess' || (mode as string) === 'full-access'
 }
 const dangerouslySkipPermissionsNotice: StatusNoticeDefinition = {
   id: 'dangerously-skip-permissions-no-sandbox',
   type: 'warning',
-  isActive: ctx =>
-    hasDangerouslySkipPermissionsArg() ||
-    ctx.permissionMode === 'bypassPermissions',
-  render: () => <WarningNoticeRow>
-      <Text color="warning">
-        <Text bold>--dangerously-skip-permissions</Text> is active.
-      </Text>
-      <Text dimColor>
-        Every tool consent check is bypassed. Only use inside a sandbox with no internet access.
-        Restart without the flag to re-enable prompts.
-      </Text>
-    </WarningNoticeRow>
+  isActive: ctx => isDangerousMode(ctx.permissionMode),
+  render: ctx => {
+    const mode = ctx.permissionMode;
+    const isFullAccess = isFullAccessMode(mode);
+    return <WarningNoticeRow>
+        <Text color="warning">
+          <Text bold>{mode}</Text> mode is active.
+        </Text>
+        <Text dimColor>
+          {isFullAccess
+            ? 'Most tool consent checks are bypassed, including safety-check prompts. Hard deny rules and user-interaction prompts still apply. Only use inside a sandbox with no internet access. Restart without the bypass flag/mode to re-enable prompts.'
+            : 'Most tool consent checks are bypassed. Deny rules, user-interaction prompts, content-specific ask rules, and safety-check guardrails still apply. Only use inside a sandbox with no internet access.'}
+        </Text>
+      </WarningNoticeRow>
+  },
 };
 
 // All notice definitions

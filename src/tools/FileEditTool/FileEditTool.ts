@@ -31,8 +31,10 @@ import {
 } from '../../utils/fileHistory.js'
 import { logFileOperation } from '../../utils/fileOperationAnalytics.js'
 import {
+  canRewriteLosslessly,
   type LineEndingType,
-  readFileSyncWithMetadata,
+  LOSSY_REWRITE_ERROR,
+  readFileSyncForRewrite,
 } from '../../utils/fileRead.js'
 import { formatFileSize } from '../../utils/format.js'
 import { getFsImplementation } from '../../utils/fsOperations.js'
@@ -41,6 +43,7 @@ import {
   type ToolUseDiff,
 } from '../../utils/gitDiff.js'
 import { logError } from '../../utils/log.js'
+import { getMemoryIndexSizeFeedback } from '../../utils/memoryFileDetection.js'
 import { expandPath } from '../../utils/path.js'
 import {
   checkWritePermissionForTool,
@@ -70,6 +73,7 @@ import {
   userFacingName,
 } from './UI.js'
 import {
+  applyEditToFile,
   areFileEditsInputsEquivalent,
   findActualString,
   getPatchForEdit,
@@ -203,6 +207,7 @@ export const FileEditTool = buildTool({
     // instead of calling detectFileEncoding (which does its own sync readSync
     // and would fail with a wasted ENOENT when the file doesn't exist).
     let fileContent: string | null
+    let rewritable = true
     try {
       const fileBuffer = await fs.readFileBytes(fullFilePath)
       const encoding: BufferEncoding =
@@ -211,6 +216,7 @@ export const FileEditTool = buildTool({
         fileBuffer[1] === 0xfe
           ? 'utf16le'
           : 'utf8'
+      rewritable = canRewriteLosslessly(fileBuffer, encoding)
       fileContent = fileBuffer.toString(encoding).replaceAll('\r\n', '\n')
     } catch (e) {
       if (isENOENT(e)) {
@@ -310,6 +316,15 @@ export const FileEditTool = buildTool({
       }
     }
 
+    if (!rewritable) {
+      return {
+        result: false,
+        behavior: 'ask',
+        message: LOSSY_REWRITE_ERROR,
+        errorCode: 11,
+      }
+    }
+
     const file = fileContent
 
     // Use findActualString to handle quote normalization
@@ -346,12 +361,13 @@ export const FileEditTool = buildTool({
     const settingsValidationResult = validateInputForSettingsFileEdit(
       fullFilePath,
       file,
-      () => {
-        // Simulate the edit to get the final content using the exact same logic as the tool
-        return replace_all
-          ? file.replaceAll(actualOldString, new_string)
-          : file.replace(actualOldString, new_string)
-      },
+      () =>
+        applyEditToFile(
+          file,
+          actualOldString,
+          preserveQuoteStyle(old_string, actualOldString, new_string),
+          replace_all,
+        ),
     )
 
     if (settingsValidationResult !== null) {
@@ -404,7 +420,7 @@ export const FileEditTool = buildTool({
     // Discover skills from this file's path (fire-and-forget, non-blocking)
     // Skip in simple mode - no skills available
     const cwd = getCwd()
-    if (!isEnvTruthy(process.env.CLAUDE_CODE_SIMPLE)) {
+    if (!isEnvTruthy(process.env.OPENCLAUDE_SIMPLE)) {
       const newSkillDirs = await discoverSkillDirsForPaths(
         [absoluteFilePath],
         cwd,
@@ -490,11 +506,11 @@ export const FileEditTool = buildTool({
     // 5. Write to disk
     writeTextContent(absoluteFilePath, updatedFile, encoding, endings)
 
-    // Notify LSP servers about file modification (didChange) and save (didSave)
     const lspManager = getLspServerManager()
     if (lspManager) {
-      // Clear previously delivered diagnostics so new ones will be shown
-      clearDeliveredDiagnosticsForFile(`file://${absoluteFilePath}`)
+      // Clear previously delivered diagnostics after a successful write so
+      // new diagnostics will be shown.
+      clearDeliveredDiagnosticsForFile(absoluteFilePath)
       // didChange: Content has been modified
       lspManager
         .changeFile(absoluteFilePath, updatedFile)
@@ -547,7 +563,7 @@ export const FileEditTool = buildTool({
 
     let gitDiff: ToolUseDiff | undefined
     if (
-      isEnvTruthy(process.env.CLAUDE_CODE_REMOTE) &&
+      isEnvTruthy(process.env.OPENCLAUDE_REMOTE) &&
       getFeatureValue_CACHED_MAY_BE_STALE('tengu_quartz_lantern', false)
     ) {
       const startTime = Date.now()
@@ -560,6 +576,14 @@ export const FileEditTool = buildTool({
       })
     }
 
+    // Measure what writeTextContent persisted: `updatedFile` is LF-normalized,
+    // and a CRLF index is one byte per line larger on disk.
+    const memoryIndexFeedback = getMemoryIndexSizeFeedback(
+      absoluteFilePath,
+      updatedFile,
+      endings,
+    )
+
     // 8. Yield result
     const data = {
       filePath: file_path,
@@ -570,13 +594,17 @@ export const FileEditTool = buildTool({
       userModified: userModified ?? false,
       replaceAll: replace_all,
       ...(gitDiff && { gitDiff }),
+      ...(memoryIndexFeedback && { memoryIndexFeedback }),
     }
     return {
       data,
     }
   },
   mapToolResultToToolResultBlockParam(data: FileEditOutput, toolUseID) {
-    const { filePath, userModified, replaceAll } = data
+    const { filePath, userModified, replaceAll, memoryIndexFeedback } = data
+    const feedbackSuffix = memoryIndexFeedback
+      ? `\n\n${memoryIndexFeedback}`
+      : ''
     const modifiedNote = userModified
       ? '.  The user modified your proposed changes before accepting them. '
       : ''
@@ -585,14 +613,14 @@ export const FileEditTool = buildTool({
       return {
         tool_use_id: toolUseID,
         type: 'tool_result',
-        content: `The file ${filePath} has been updated${modifiedNote}. All occurrences were successfully replaced.`,
+        content: `The file ${filePath} has been updated${modifiedNote}. All occurrences were successfully replaced.${feedbackSuffix}`,
       }
     }
 
     return {
       tool_use_id: toolUseID,
       type: 'tool_result',
-      content: `The file ${filePath} has been updated successfully${modifiedNote}.`,
+      content: `The file ${filePath} has been updated successfully${modifiedNote}.${feedbackSuffix}`,
     }
   },
 } satisfies ToolDef<ReturnType<typeof inputSchema>, FileEditOutput>)
@@ -607,7 +635,7 @@ function readFileForEdit(absoluteFilePath: string): {
 } {
   try {
     // eslint-disable-next-line custom-rules/no-sync-fs
-    const meta = readFileSyncWithMetadata(absoluteFilePath)
+    const meta = readFileSyncForRewrite(absoluteFilePath)
     return {
       content: meta.content,
       fileExists: true,

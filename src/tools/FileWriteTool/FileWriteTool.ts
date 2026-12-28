@@ -33,6 +33,7 @@ import {
 } from '../../utils/gitDiff.js'
 import { lazySchema } from '../../utils/lazySchema.js'
 import { logError } from '../../utils/log.js'
+import { getMemoryIndexSizeFeedback } from '../../utils/memoryFileDetection.js'
 import { expandPath } from '../../utils/path.js'
 import {
   checkWritePermissionForTool,
@@ -84,6 +85,12 @@ const outputSchema = lazySchema(() =>
         'The original file content before the write (null for new files)',
       ),
     gitDiff: gitDiffSchema().optional(),
+    memoryIndexFeedback: z
+      .string()
+      .optional()
+      .describe(
+        'Size feedback when the written file is a memory index near or over its load cap',
+      ),
   }),
 )
 type OutputSchema = ReturnType<typeof outputSchema>
@@ -304,11 +311,11 @@ export const FileWriteTool = buildTool({
     // overwriting a CRLF file or when binaries in cwd poisoned the repo sample.
     writeTextContent(fullFilePath, content, enc, 'LF')
 
-    // Notify LSP servers about file modification (didChange) and save (didSave)
     const lspManager = getLspServerManager()
     if (lspManager) {
-      // Clear previously delivered diagnostics so new ones will be shown
-      clearDeliveredDiagnosticsForFile(`file://${fullFilePath}`)
+      // Clear previously delivered diagnostics after a successful write so
+      // new diagnostics will be shown.
+      clearDeliveredDiagnosticsForFile(fullFilePath)
       // didChange: Content has been modified
       lspManager.changeFile(fullFilePath, content).catch((err: Error) => {
         logForDebugging(
@@ -346,7 +353,7 @@ export const FileWriteTool = buildTool({
 
     let gitDiff: ToolUseDiff | undefined
     if (
-      isEnvTruthy(process.env.CLAUDE_CODE_REMOTE) &&
+      isEnvTruthy(process.env.OPENCLAUDE_REMOTE) &&
       getFeatureValue_CACHED_MAY_BE_STALE('tengu_quartz_lantern', false)
     ) {
       const startTime = Date.now()
@@ -358,6 +365,11 @@ export const FileWriteTool = buildTool({
         hasDiff: !!diff,
       })
     }
+
+    const memoryIndexFeedback = getMemoryIndexSizeFeedback(
+      fullFilePath,
+      content,
+    )
 
     if (oldContent) {
       const patch = getPatchForDisplay({
@@ -379,6 +391,7 @@ export const FileWriteTool = buildTool({
         structuredPatch: patch,
         originalFile: oldContent,
         ...(gitDiff && { gitDiff }),
+        ...(memoryIndexFeedback && { memoryIndexFeedback }),
       }
       // Track lines added and removed for file updates, right before yielding result
       countLinesChanged(patch)
@@ -402,6 +415,7 @@ export const FileWriteTool = buildTool({
       structuredPatch: [],
       originalFile: null,
       ...(gitDiff && { gitDiff }),
+      ...(memoryIndexFeedback && { memoryIndexFeedback }),
     }
 
     // For creation of new files, count all lines as additions, right before yielding the result
@@ -418,19 +432,25 @@ export const FileWriteTool = buildTool({
       data,
     }
   },
-  mapToolResultToToolResultBlockParam({ filePath, type }, toolUseID) {
+  mapToolResultToToolResultBlockParam(
+    { filePath, type, memoryIndexFeedback },
+    toolUseID,
+  ) {
+    const feedbackSuffix = memoryIndexFeedback
+      ? `\n\n${memoryIndexFeedback}`
+      : ''
     switch (type) {
       case 'create':
         return {
           tool_use_id: toolUseID,
           type: 'tool_result',
-          content: `File created successfully at: ${filePath}`,
+          content: `File created successfully at: ${filePath}${feedbackSuffix}`,
         }
       case 'update':
         return {
           tool_use_id: toolUseID,
           type: 'tool_result',
-          content: `The file ${filePath} has been updated successfully.`,
+          content: `The file ${filePath} has been updated successfully.${feedbackSuffix}`,
         }
     }
   },

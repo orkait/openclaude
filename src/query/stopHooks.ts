@@ -17,6 +17,10 @@ import type {
   ToolUseSummaryMessage,
 } from '../types/message.js'
 import { createAttachmentMessage } from '../utils/attachments.js'
+import {
+  getQueryAbortSystemMessage,
+  shouldCreateUserInterruptionMessage,
+} from '../utils/abortReasons.js'
 import { logForDebugging } from '../utils/debug.js'
 import { errorMessage } from '../utils/errors.js'
 import type { REPLHookContext } from '../utils/hooks/postSamplingHooks.js'
@@ -142,7 +146,7 @@ export async function* handleStopHooks(
   // string matches.
   if (
     feature('TEMPLATES') &&
-    process.env.CLAUDE_JOB_DIR &&
+    process.env.OPENCLAUDE_JOB_DIR &&
     querySource.startsWith('repl_main_thread') &&
     !toolUseContext.agentId
   ) {
@@ -153,7 +157,7 @@ export async function* handleStopHooks(
       (m): m is AssistantMessage => m.type === 'assistant',
     )
     const p = jobClassifierModule!
-      .classifyAndWriteState(process.env.CLAUDE_JOB_DIR, turnAssistantMessages)
+      .classifyAndWriteState(process.env.OPENCLAUDE_JOB_DIR, turnAssistantMessages)
       .catch(err => {
         logForDebugging(`[job] classifier error: ${errorMessage(err)}`, {
           level: 'error',
@@ -170,7 +174,7 @@ export async function* handleStopHooks(
   // or forked agents contending for resources during shutdown.
   if (!isBareMode()) {
     // Inline env check for dead code elimination in external builds
-    if (!isEnvDefinedFalsy(process.env.CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION)) {
+    if (!isEnvDefinedFalsy(process.env.OPENCLAUDE_ENABLE_PROMPT_SUGGESTION)) {
       void executePromptSuggestion(stopHookContext)
     }
     if (
@@ -316,13 +320,18 @@ export async function* handleStopHooks(
 
       // Check if we were aborted during hook execution
       if (toolUseContext.abortController.signal.aborted) {
+        const abortReason = toolUseContext.abortController.signal.reason
         logEvent('tengu_pre_stop_hooks_cancelled', {
           queryChainId: toolUseContext.queryTracking
             ?.chainId as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
 
           queryDepth: toolUseContext.queryTracking?.depth,
         })
-        if (toolUseContext.abortController.signal.reason !== 'interrupt') {
+        const abortSystemMessage = getQueryAbortSystemMessage(abortReason)
+        if (abortSystemMessage) {
+          yield createSystemMessage(abortSystemMessage, 'warning')
+        }
+        if (shouldCreateUserInterruptionMessage(abortReason)) {
           yield createUserInterruptionMessage({
             toolUse: false,
           })
@@ -539,6 +548,10 @@ export async function* handleStopHooks(
         deps: goalEvaluationDeps,
       })
       if (goalBlockingErrors.length > 0) {
+        // Each goal continuation is its own turn (bounded by the goal's
+        // maxTurns), so give it a fresh query hard-maximum window instead of
+        // stopping the whole goal run one hard maximum after it started.
+        toolUseContext.queryActivity?.renewHardMaxWindow?.()
         for (const userMessage of goalBlockingErrors) {
           yield userMessage
         }

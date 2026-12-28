@@ -14,9 +14,9 @@ export const PROVIDER_PRESET_MANIFEST = [
     "routeId": "gitlawb-opengateway",
     "vendorId": "openai",
     "gatewayId": "gitlawb-opengateway",
-    "description": "Gitlawb Opengateway - (API key required, signup at https://gitlawb.com/opengateway/keys)",
-    "label": "Gitlawb Opengateway",
-    "name": "Gitlawb Opengateway",
+    "description": "Twigpine OpenGateway - (API key required, signup at https://twigpine.com/console/gateway/keys)",
+    "label": "Twigpine OpenGateway",
+    "name": "Twigpine OpenGateway",
     "apiKeyEnvVars": [
       "OPENGATEWAY_API_KEY"
     ],
@@ -27,8 +27,26 @@ export const PROVIDER_PRESET_MANIFEST = [
     "modelEnvVars": [
       "OPENAI_MODEL"
     ],
-    "fallbackBaseUrl": "https://opengateway.gitlawb.com/v1",
-    "fallbackModel": "mimo-v2.5-pro",
+    "fallbackBaseUrl": "https://api.twigpine.com/v1",
+    "fallbackModel": "auto",
+    "badge": {
+      "text": "Recommended",
+      "color": "success"
+    }
+  },
+  {
+    "preset": "aimlapi",
+    "routeKind": "gateway",
+    "routeId": "aimlapi",
+    "vendorId": "openai",
+    "gatewayId": "aimlapi",
+    "description": "1,000+ models OpenAI compatible endpoint",
+    "apiKeyEnvVars": [
+      "AIMLAPI_API_KEY"
+    ],
+    "modelEnvVars": [
+      "OPENAI_MODEL"
+    ],
     "badge": {
       "text": "Recommended",
       "color": "success"
@@ -70,6 +88,36 @@ export const PROVIDER_PRESET_MANIFEST = [
     "description": "Alibaba DashScope International endpoint",
     "apiKeyEnvVars": [
       "DASHSCOPE_API_KEY"
+    ]
+  },
+  {
+    "preset": "api-route",
+    "routeKind": "gateway",
+    "routeId": "api-route",
+    "vendorId": "openai",
+    "gatewayId": "api-route",
+    "description": "API Route OpenAI-compatible multi-model gateway",
+    "apiKeyEnvVars": [
+      "API_ROUTE_API_KEY"
+    ],
+    "modelEnvVars": [
+      "API_ROUTE_MODEL",
+      "OPENAI_MODEL"
+    ]
+  },
+  {
+    "preset": "apismart",
+    "routeKind": "gateway",
+    "routeId": "apismart",
+    "vendorId": "openai",
+    "gatewayId": "apismart",
+    "description": "ApiSmart unified OpenAI-compatible gateway",
+    "apiKeyEnvVars": [
+      "APISMART_API_KEY"
+    ],
+    "modelEnvVars": [
+      "APISMART_MODEL",
+      "OPENAI_MODEL"
     ]
   },
   {
@@ -118,9 +166,74 @@ export const PROVIDER_PRESET_MANIFEST = [
     "routeId": "cline",
     "vendorId": "openai",
     "gatewayId": "cline",
-    "description": "Cline subscription (sign in to Cline, set CLAUDE_CODE_USE_CLINE=1)",
+    "description": "Cline subscription (sign in to Cline, set OPENCLAUDE_USE_CLINE=1)",
     "modelEnvVars": [
       "CLINE_MODEL",
+      "OPENAI_MODEL"
+    ]
+  },
+  {
+    "preset": "clinepass",
+    "routeKind": "gateway",
+    "routeId": "clinepass",
+    "vendorId": "openai",
+    "gatewayId": "clinepass",
+    "description": "ClinePass - AI model gateway with usage limits",
+    "apiKeyEnvVars": [
+      "CLINE_API_KEY"
+    ],
+    "modelEnvVars": [
+      "CLINE_API_MODEL",
+      "OPENAI_MODEL"
+    ]
+  },
+  {
+    "preset": "cloudflare",
+    "routeKind": "gateway",
+    "routeId": "cloudflare",
+    "vendorId": "openai",
+    "gatewayId": "cloudflare",
+    "description": "Cloudflare Workers AI OpenAI-compatible endpoint. Replace <ACCOUNT_ID> in the base URL with your Cloudflare account id.",
+    "label": "Cloudflare Workers AI",
+    "name": "Cloudflare Workers AI",
+    "apiKeyEnvVars": [
+      "CLOUDFLARE_API_TOKEN"
+    ],
+    "modelEnvVars": [
+      "OPENAI_MODEL"
+    ]
+  },
+  {
+    "preset": "commandcode",
+    "routeKind": "gateway",
+    "routeId": "commandcode",
+    "vendorId": "openai",
+    "gatewayId": "commandcode",
+    "description": "Command Code hybrid OpenAI-compatible gateway",
+    "apiKeyEnvVars": [
+      "CMD_API_KEY",
+      "COMMANDCODE_API_KEY",
+      "COMMAND_CODE_API_KEY"
+    ],
+    "modelEnvVars": [
+      "OPENAI_MODEL"
+    ]
+  },
+  {
+    "preset": "concentrate",
+    "routeKind": "gateway",
+    "routeId": "concentrate",
+    "vendorId": "openai",
+    "gatewayId": "concentrate",
+    "description": "Concentrate AI — 150+ models via OpenAI-compatible API",
+    "apiKeyEnvVars": [
+      "CONCENTRATE_API_KEY"
+    ],
+    "baseUrlEnvVars": [
+      "CONCENTRATE_BASE_URL"
+    ],
+    "modelEnvVars": [
+      "CONCENTRATE_MODEL",
       "OPENAI_MODEL"
     ]
   },
@@ -148,11 +261,26 @@ export const PROVIDER_PRESET_MANIFEST = [
     ]
   },
   {
+    "preset": "gmi-cloud",
+    "routeKind": "gateway",
+    "routeId": "gmi-cloud",
+    "vendorId": "openai",
+    "gatewayId": "gmi-cloud",
+    "description": "GMI Cloud inference (OpenAI-compatible)",
+    "apiKeyEnvVars": [
+      "GMI_API_KEY"
+    ],
+    "modelEnvVars": [
+      "GMI_MODEL",
+      "OPENAI_MODEL"
+    ]
+  },
+  {
     "preset": "gemini",
     "routeKind": "vendor",
     "routeId": "gemini",
     "vendorId": "gemini",
-    "description": "Gemini OpenAI-compatible endpoint",
+    "description": "Google AI / Gemini OpenAI-compatible endpoint",
     "apiKeyEnvVars": [
       "GEMINI_API_KEY"
     ]
@@ -177,6 +305,21 @@ export const PROVIDER_PRESET_MANIFEST = [
     "description": "Hicap OpenAI-compatible gateway",
     "apiKeyEnvVars": [
       "HICAP_API_KEY"
+    ],
+    "modelEnvVars": [
+      "OPENAI_MODEL"
+    ]
+  },
+  {
+    "preset": "llmtr",
+    "routeKind": "gateway",
+    "routeId": "llmtr",
+    "vendorId": "openai",
+    "gatewayId": "llmtr",
+    "description": "LLMTR OpenAI-compatible multi-model gateway",
+    "apiKeyEnvVars": [
+      "LLMTR_API_KEY",
+      "OPENAI_API_KEY"
     ],
     "modelEnvVars": [
       "OPENAI_MODEL"
@@ -211,6 +354,46 @@ export const PROVIDER_PRESET_MANIFEST = [
     "vendorId": "openai",
     "gatewayId": "ollama",
     "description": "Local or remote Ollama endpoint",
+    "modelEnvVars": [
+      "OPENAI_MODEL"
+    ]
+  },
+  {
+    "preset": "rapid-mlx",
+    "routeKind": "gateway",
+    "routeId": "rapid-mlx",
+    "vendorId": "openai",
+    "gatewayId": "rapid-mlx",
+    "description": "Local Rapid-MLX endpoint",
+    "modelEnvVars": [
+      "OPENAI_MODEL"
+    ]
+  },
+  {
+    "preset": "longcat",
+    "routeKind": "vendor",
+    "routeId": "longcat",
+    "vendorId": "longcat",
+    "description": "LongCat OpenAI-compatible API (Meituan)",
+    "label": "LongCat",
+    "name": "LongCat",
+    "apiKeyEnvVars": [
+      "LONGCAT_API_KEY"
+    ],
+    "modelEnvVars": [
+      "OPENAI_MODEL"
+    ]
+  },
+  {
+    "preset": "merge-gateway",
+    "routeKind": "gateway",
+    "routeId": "merge-gateway",
+    "vendorId": "openai",
+    "gatewayId": "merge-gateway",
+    "description": "Merge Gateway multi-provider model router",
+    "apiKeyEnvVars": [
+      "MERGE_GATEWAY_API_KEY"
+    ],
     "modelEnvVars": [
       "OPENAI_MODEL"
     ]
@@ -300,7 +483,7 @@ export const PROVIDER_PRESET_MANIFEST = [
     "routeId": "opencode-go",
     "vendorId": "openai",
     "gatewayId": "opencode-go",
-    "description": "OpenCode Go - $10/mo subscription for open models (13 models)",
+    "description": "OpenCode Go - $10/mo subscription for open models",
     "apiKeyEnvVars": [
       "OPENCODE_API_KEY"
     ],
@@ -314,7 +497,7 @@ export const PROVIDER_PRESET_MANIFEST = [
     "routeId": "opencode",
     "vendorId": "openai",
     "gatewayId": "opencode",
-    "description": "OpenCode Zen - pay-as-you-go AI gateway (48 models)",
+    "description": "OpenCode Zen - pay-as-you-go AI gateway",
     "apiKeyEnvVars": [
       "OPENCODE_API_KEY"
     ],
@@ -331,6 +514,50 @@ export const PROVIDER_PRESET_MANIFEST = [
     "description": "OpenRouter OpenAI-compatible endpoint",
     "apiKeyEnvVars": [
       "OPENROUTER_API_KEY"
+    ]
+  },
+  {
+    "preset": "orcarouter",
+    "routeKind": "gateway",
+    "routeId": "orcarouter",
+    "vendorId": "openai",
+    "gatewayId": "orcarouter",
+    "description": "OrcaRouter OpenAI-compatible endpoint",
+    "apiKeyEnvVars": [
+      "ORCAROUTER_API_KEY"
+    ]
+  },
+  {
+    "preset": "requesty",
+    "routeKind": "gateway",
+    "routeId": "requesty",
+    "vendorId": "openai",
+    "gatewayId": "requesty",
+    "description": "Requesty OpenAI-compatible gateway",
+    "apiKeyEnvVars": [
+      "REQUESTY_API_KEY"
+    ]
+  },
+  {
+    "preset": "runcrate",
+    "routeKind": "gateway",
+    "routeId": "runcrate",
+    "vendorId": "openai",
+    "gatewayId": "runcrate",
+    "description": "Runcrate gateway",
+    "apiKeyEnvVars": [
+      "RUNCRATE_API_KEY"
+    ]
+  },
+  {
+    "preset": "straitly",
+    "routeKind": "gateway",
+    "routeId": "straitly",
+    "vendorId": "openai",
+    "gatewayId": "straitly",
+    "description": "Straitly OpenAI-compatible gateway",
+    "apiKeyEnvVars": [
+      "STRAITLY_API_KEY"
     ]
   },
   {
@@ -431,8 +658,8 @@ export const PROVIDER_PRESET_MANIFEST = [
     "vendorId": "openai",
     "gatewayId": "custom",
     "description": "Any OpenAI-compatible provider",
-    "label": "Custom",
-    "name": "Custom OpenAI-compatible",
+    "label": "Custom (OpenAI-compatible)",
+    "name": "Custom (OpenAI-compatible)",
     "apiKeyEnvVars": [
       "OPENAI_API_KEYS",
       "OPENAI_API_KEY"
@@ -445,26 +672,59 @@ export const PROVIDER_PRESET_MANIFEST = [
       "OPENAI_MODEL"
     ],
     "fallbackBaseUrl": "http://localhost:11434/v1"
+  },
+  {
+    "preset": "custom-anthropic",
+    "routeKind": "anthropic-proxy",
+    "routeId": "custom-anthropic",
+    "vendorId": "anthropic",
+    "description": "Any Anthropic Messages API-compatible provider",
+    "label": "Custom (Anthropic-compatible)",
+    "name": "Custom (Anthropic-compatible)",
+    "apiKeyEnvVars": [
+      "ANTHROPIC_AUTH_TOKEN",
+      "ANTHROPIC_API_KEY"
+    ],
+    "baseUrlEnvVars": [
+      "ANTHROPIC_BASE_URL"
+    ],
+    "modelEnvVars": [
+      "ANTHROPIC_MODEL"
+    ],
+    "fallbackBaseUrl": "https://anthropic-proxy.example",
+    "fallbackModel": "claude-sonnet-4-6"
   }
 ] as const satisfies readonly ProviderPresetManifestEntry[]
 export type ProviderPreset = (typeof PROVIDER_PRESET_MANIFEST)[number]['preset']
 export const ORDERED_PROVIDER_PRESETS = [
   "gitlawb-opengateway",
+  "aimlapi",
   "anthropic",
   "dashscope-cn",
   "dashscope-intl",
+  "api-route",
+  "apismart",
   "atlas-cloud",
   "azure-openai",
   "bankr",
   "cline",
+  "clinepass",
+  "cloudflare",
+  "commandcode",
+  "concentrate",
   "deepseek",
   "fireworks",
+  "gmi-cloud",
   "gemini",
   "groq",
   "hicap",
+  "llmtr",
   "lmstudio",
   "atomic-chat",
   "ollama",
+  "rapid-mlx",
+  "longcat",
+  "merge-gateway",
   "minimax",
   "mistral",
   "moonshotai",
@@ -475,11 +735,16 @@ export const ORDERED_PROVIDER_PRESETS = [
   "opencode-go",
   "opencode",
   "openrouter",
+  "orcarouter",
+  "requesty",
+  "runcrate",
+  "straitly",
   "together",
   "venice",
   "xai",
   "xiaomi-mimo",
   "xiaomi-mimo-token",
   "zai",
-  "custom"
+  "custom",
+  "custom-anthropic"
 ] as const

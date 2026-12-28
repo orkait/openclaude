@@ -20,6 +20,7 @@ import { stripDisplayTags, stripDisplayTagsAllowEmpty } from './displayTags.js'
 import { isEnvTruthy } from './envUtils.js'
 import { toError } from './errors.js'
 import { isEssentialTrafficOnly } from './privacyLevel.js'
+import { jsonRedactor, redactSensitiveInfo } from './redaction.js'
 import { jsonParse } from './slowOperations.js'
 
 /**
@@ -99,6 +100,25 @@ const errorQueue: QueuedErrorEvent[] = []
 // Sink - initialized during app startup
 let errorLogSink: ErrorLogSink | null = null
 
+function queueOrDispatchErrorEvent(event: QueuedErrorEvent): void {
+  if (errorLogSink === null) {
+    errorQueue.push(event)
+    return
+  }
+
+  switch (event.type) {
+    case 'error':
+      errorLogSink.logError(event.error)
+      break
+    case 'mcpError':
+      errorLogSink.logMCPError(event.serverName, event.error)
+      break
+    case 'mcpDebug':
+      errorLogSink.logMCPDebug(event.serverName, event.message)
+      break
+  }
+}
+
 /**
  * Attach the error log sink that will receive all error events.
  * Queued events are drained immediately to ensure no errors are lost.
@@ -119,17 +139,7 @@ export function attachErrorLogSink(newSink: ErrorLogSink): void {
     errorQueue.length = 0
 
     for (const event of queuedEvents) {
-      switch (event.type) {
-        case 'error':
-          errorLogSink.logError(event.error)
-          break
-        case 'mcpError':
-          errorLogSink.logMCPError(event.serverName, event.error)
-          break
-        case 'mcpDebug':
-          errorLogSink.logMCPDebug(event.serverName, event.message)
-          break
-      }
+      queueOrDispatchErrorEvent(event)
     }
   }
 }
@@ -167,36 +177,73 @@ export function logError(error: unknown): void {
   try {
     // Check if error reporting should be disabled
     if (
-      // Cloud providers (Bedrock/Vertex/Foundry) always disable features
-      isEnvTruthy(process.env.CLAUDE_CODE_USE_BEDROCK) ||
-      isEnvTruthy(process.env.CLAUDE_CODE_USE_VERTEX) ||
-      isEnvTruthy(process.env.CLAUDE_CODE_USE_FOUNDRY) ||
+      // Cloud providers (Bedrock/Vertex/Gemini Vertex/Foundry) always disable features
+      isEnvTruthy(process.env.OPENCLAUDE_USE_BEDROCK) ||
+      isEnvTruthy(process.env.OPENCLAUDE_USE_VERTEX) ||
+      isEnvTruthy(process.env.OPENCLAUDE_USE_GEMINI_VERTEX) ||
+      isEnvTruthy(process.env.OPENCLAUDE_USE_FOUNDRY) ||
       process.env.DISABLE_ERROR_REPORTING ||
       isEssentialTrafficOnly()
     ) {
       return
     }
 
-    const errorStr = err.stack || err.message
+    // Build a sanitized copy so callers that keep a reference to the
+    // original error don't see redacted message/stack as a side effect.
+    const sanitizedErr = sanitizeError(err)
 
     const errorInfo = {
-      error: errorStr,
+      error: sanitizedErr.stack || sanitizedErr.message,
       timestamp: new Date().toISOString(),
     }
 
     // Always add to in-memory log (no dependencies needed)
     addToInMemoryErrorLog(errorInfo)
 
-    // If sink not attached, queue the event
-    if (errorLogSink === null) {
-      errorQueue.push({ type: 'error', error: err })
-      return
-    }
-
-    errorLogSink.logError(err)
+    queueOrDispatchErrorEvent({ type: 'error', error: sanitizedErr })
   } catch {
     // pass
   }
+}
+
+/**
+ * Build a sanitized copy of an Error that has its message, stack, and all
+ * enumerable own string/object properties redacted. The original error is
+ * not mutated. The returned copy shares the same prototype chain so
+ * `instanceof` checks and inherited getters (e.g. `.name`) still work.
+ *
+ * @internal exported for testing only
+ */
+export function sanitizeError(err: Error): Error {
+  const sanitizedErr = Object.assign(Object.create(Object.getPrototypeOf(err)), err)
+  sanitizedErr.message = redactSensitiveInfo(err.message)
+  if (err.stack) {
+    sanitizedErr.stack = redactSensitiveInfo(err.stack)
+  }
+  for (const key of Object.keys(err)) {
+    const value = (err as unknown as Record<string, unknown>)[key]
+    if (typeof value === 'string') {
+      const redacted = jsonRedactor(key, value)
+      if (typeof redacted === 'string') {
+        (sanitizedErr as unknown as Record<string, unknown>)[key] = redacted
+      }
+    } else if (typeof value === 'object' && value !== null) {
+      const topLevelRedacted = jsonRedactor(key, value)
+      if (topLevelRedacted !== value) {
+        ;(sanitizedErr as unknown as Record<string, unknown>)[key] =
+          topLevelRedacted
+        continue
+      }
+      try {
+        ;(sanitizedErr as unknown as Record<string, unknown>)[key] = JSON.parse(
+          JSON.stringify(value, jsonRedactor),
+        )
+      } catch {
+        ;(sanitizedErr as unknown as Record<string, unknown>)[key] = "[REDACTED]"
+      }
+    }
+  }
+  return sanitizedErr
 }
 
 export function getInMemoryErrors(): { error: string; timestamp: string }[] {
@@ -302,13 +349,7 @@ function parseISOString(s: string): Date {
 
 export function logMCPError(serverName: string, error: unknown): void {
   try {
-    // If sink not attached, queue the event
-    if (errorLogSink === null) {
-      errorQueue.push({ type: 'mcpError', serverName, error })
-      return
-    }
-
-    errorLogSink.logMCPError(serverName, error)
+    queueOrDispatchErrorEvent({ type: 'mcpError', serverName, error })
   } catch {
     // Silently fail
   }
@@ -316,13 +357,7 @@ export function logMCPError(serverName: string, error: unknown): void {
 
 export function logMCPDebug(serverName: string, message: string): void {
   try {
-    // If sink not attached, queue the event
-    if (errorLogSink === null) {
-      errorQueue.push({ type: 'mcpDebug', serverName, message })
-      return
-    }
-
-    errorLogSink.logMCPDebug(serverName, message)
+    queueOrDispatchErrorEvent({ type: 'mcpDebug', serverName, message })
   } catch {
     // Silently fail
   }

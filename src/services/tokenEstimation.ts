@@ -1,4 +1,5 @@
 import type { Anthropic } from '@anthropic-ai/sdk'
+import { importOptionalRuntimeModule } from '../utils/optionalRuntimeModule.js'
 import type { BetaMessageParam as MessageParam } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
 // @aws-sdk/client-bedrock-runtime is imported dynamically in countTokensWithBedrock()
 // to defer ~279KB of AWS SDK code until a Bedrock call is actually made
@@ -470,14 +471,14 @@ export async function countTokensViaHaikuFallback(
 
   // If we're on Vertex and using global region, always use Sonnet since Haiku is not available there.
   const isVertexGlobalEndpoint =
-    isEnvTruthy(process.env.CLAUDE_CODE_USE_VERTEX) &&
+    isEnvTruthy(process.env.OPENCLAUDE_USE_VERTEX) &&
     getVertexRegionForModel(getSmallFastModel()) === 'global'
   // If we're on Bedrock with thinking blocks, use Sonnet since Haiku 3.5 doesn't support thinking
   const isBedrockWithThinking =
-    isEnvTruthy(process.env.CLAUDE_CODE_USE_BEDROCK) && containsThinking
+    isEnvTruthy(process.env.OPENCLAUDE_USE_BEDROCK) && containsThinking
   // If we're on Vertex with thinking blocks, use Sonnet since Haiku 3.5 doesn't support thinking
   const isVertexWithThinking =
-    isEnvTruthy(process.env.CLAUDE_CODE_USE_VERTEX) && containsThinking
+    isEnvTruthy(process.env.OPENCLAUDE_USE_VERTEX) && containsThinking
   // Otherwise always use Haiku - Haiku 4.5 supports thinking blocks.
   // WARNING: if you change this to use a non-Haiku model, this request will fail in 1P unless it uses getCLISyspromptPrefix.
   // Note: We don't need Sonnet for tool_reference blocks because we strip them via
@@ -581,13 +582,16 @@ export function roughTokenCountEstimationForMessage(message: {
   return 0
 }
 
+type ToolResultContentBlock = Exclude<
+  Anthropic.ToolResultBlockParam['content'], string | undefined
+>[number]
+
 function roughTokenCountEstimationForContent(
   content:
     | string
     | Array<Anthropic.ContentBlock>
-    // ToolReferenceBlockParam appears nested in tool_result content but is
-    // not part of the top-level ContentBlockParam union.
-    | Array<Anthropic.ContentBlockParam | Anthropic.ToolReferenceBlockParam>
+    // Nested tool results can include blocks absent from the top-level union.
+    | Array<Anthropic.ContentBlockParam | ToolResultContentBlock>
     | undefined,
 ): number {
   if (!content) {
@@ -609,7 +613,7 @@ function roughTokenCountEstimationForBlock(
     | Anthropic.ContentBlock
     | Anthropic.ContentBlockParam
     // Nested tool_result content block; falls through to the stringify path.
-    | Anthropic.ToolReferenceBlockParam,
+    | ToolResultContentBlock,
 ): number {
   if (typeof block === 'string') {
     return roughTokenCountEstimation(block)
@@ -694,9 +698,9 @@ async function countTokensWithBedrock({
       }),
     }
 
-    const { CountTokensCommand } = await import(
-      '@aws-sdk/client-bedrock-runtime'
-    )
+    const { CountTokensCommand } = await importOptionalRuntimeModule<
+      typeof import('@aws-sdk/client-bedrock-runtime')
+    >('@aws-sdk/client-bedrock-runtime', 'AWS Bedrock')
     const input: CountTokensCommandInput = {
       modelId,
       input: {

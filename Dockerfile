@@ -1,10 +1,12 @@
 # ---- build stage ----
-FROM node:22-slim AS build
+FROM node:26-slim AS build
 
 WORKDIR /app
 
 # Copy dependency manifests first for better layer caching
 COPY package.json bun.lock .bun-version ./
+# The node-domexception override in package.json resolves to this local shim
+COPY vendor/ vendor/
 
 # Install the Bun version tracked by the repo
 RUN set -eu; \
@@ -18,6 +20,7 @@ RUN bun install --frozen-lockfile
 # Copy source code
 COPY src/ src/
 COPY scripts/ scripts/
+COPY vscode-extension/ vscode-extension/
 COPY bin/ bin/
 COPY tsconfig.json ./
 
@@ -28,12 +31,13 @@ RUN bun run build
 RUN rm -rf node_modules && bun install --frozen-lockfile --production
 
 # ---- runtime stage ----
-FROM node:22-slim
+FROM node:26-slim
 
 WORKDIR /app
 
 # Copy only what's needed to run
 COPY --from=build /app/dist/cli.mjs dist/cli.mjs
+COPY --from=build /app/dist/openclaude-vscode.vsix dist/openclaude-vscode.vsix
 COPY --from=build /app/bin/ bin/
 COPY --from=build /app/node_modules/ node_modules/
 COPY --from=build /app/package.json package.json

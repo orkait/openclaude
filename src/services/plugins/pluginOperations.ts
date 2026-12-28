@@ -44,6 +44,7 @@ import {
 } from '../../utils/plugins/pluginIdentifier.js'
 import {
   formatResolutionError,
+  getHookWarning,
   installResolvedPlugin,
 } from '../../utils/plugins/pluginInstallationHelpers.js'
 import {
@@ -146,6 +147,8 @@ export type PluginOperationResult = {
   scope?: PluginScope
   /** Plugins that declare this plugin as a dependency (warning on uninstall/disable) */
   reverseDependents?: string[]
+  /** Why hooks of the installed plugin do not load. Also part of `message`. */
+  hookWarning?: string
 }
 
 /**
@@ -348,7 +351,9 @@ export async function installPluginOp(
         if (pluginEntry) {
           foundPlugin = pluginEntry
           foundMarketplace = mktName
-          marketplaceInstallLocation = mktConfig.installLocation
+          const refreshed = await loadKnownMarketplacesConfig()
+          marketplaceInstallLocation =
+            refreshed[mktName]?.installLocation ?? mktConfig.installLocation
           break
         }
       } catch (error) {
@@ -410,10 +415,11 @@ export async function installPluginOp(
 
   return {
     success: true,
-    message: `Successfully installed plugin: ${pluginId} (scope: ${scope})${result.depNote}`,
+    message: `Successfully installed plugin: ${pluginId} (scope: ${scope})${result.depNote}${result.hookWarning ? `\n${result.hookWarning}` : ''}`,
     pluginId,
     pluginName: entry.name,
     scope,
+    hookWarning: result.hookWarning,
   }
 }
 
@@ -1068,7 +1074,8 @@ async function performPluginUpdate({
     }
 
     const scopeDesc = projectPath ? `${scope} (${projectPath})` : scope
-    const message = `Plugin "${pluginName}" updated from ${oldVersion || 'unknown'} to ${newVersion} for scope ${scopeDesc}. Restart to apply changes.`
+    const hookWarning = await getHookWarning(versionedPath, pluginId, entry)
+    const message = `Plugin "${pluginName}" updated from ${oldVersion || 'unknown'} to ${newVersion} for scope ${scopeDesc}. Restart to apply changes.${hookWarning ? `\n${hookWarning}` : ''}`
 
     return {
       success: true,

@@ -7,6 +7,10 @@ import {
 } from '@anthropic-ai/sdk'
 import type { QuerySource } from 'src/constants/querySource.js'
 import type { SystemAPIErrorMessage } from 'src/types/message.js'
+import {
+  isExpectedSideTaskAbortReason,
+  normalizeAbortReason,
+} from 'src/utils/abortReasons.js'
 import { isAwsCredentialsProviderError } from 'src/utils/aws.js'
 import { logForDebugging } from 'src/utils/debug.js'
 import { logError } from 'src/utils/log.js'
@@ -45,10 +49,11 @@ import {
   checkMockRateLimitError,
   isMockRateLimitError,
 } from '../rateLimitMocking.js'
-import { REPEATED_529_ERROR_MESSAGE } from './errors.js'
+import { REPEATED_529_ERROR_MESSAGE, isOpenCodeGoQuotaError } from './errors.js'
 import { extractConnectionErrorDetails } from './errorUtils.js'
 import {
   extractOpenAICategoryMarker,
+  isOpenAIRequestNonReplayable,
   isRetryableOpenAICompatibilityFailureCategory,
 } from './openaiErrorClassification.js'
 
@@ -96,33 +101,84 @@ function shouldRetry529(querySource: QuerySource | undefined): boolean {
   )
 }
 
-// CLAUDE_CODE_UNATTENDED_RETRY: for unattended sessions (internal-only). Retries 429/529
-// indefinitely with higher backoff and periodic keep-alive yields so the host
-// environment does not mark the session idle mid-wait.
+// OPENCLAUDE_UNATTENDED_RETRY / OPENCLAUDE_RETRY_WATCHDOG: for unattended
+// sessions. Retries 429/529 indefinitely with higher backoff and periodic
+// keep-alive yields so the host environment does not mark the session idle
+// mid-wait.
 // TODO(ANT-344): the keep-alive via SystemAPIErrorMessage yields is a stopgap
 // until there's a dedicated keep-alive channel.
 const PERSISTENT_MAX_BACKOFF_MS = 5 * 60 * 1000
 const PERSISTENT_RESET_CAP_MS = 6 * 60 * 60 * 1000
 const HEARTBEAT_INTERVAL_MS = 30_000
 const PERSISTENT_MAX_ATTEMPTS = 100
+
+// Watchdog tuning envs: OPENCLAUDE_RETRY_WATCHDOG_USAGE_LIMIT_RECHECK_MS
+// retries a lifted-early usage limit sooner than the advertised reset, and
+// OPENCLAUDE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS ends the request when a
+// limit resets too far out. The recheck interval is clamped to the documented
+// 60s-3h range.
+const RECHECK_MS_MIN = 60_000
+const RECHECK_MS_MAX = 3 * 60 * 60 * 1000
+
+function readPositiveEnvMs(name: string): number | null {
+  const raw = process.env[name]
+  if (!raw) return null
+  const n = Number(raw)
+  return Number.isFinite(n) && n > 0 ? n : null
+}
+
+function readWatchdogRecheckMs(): number | null {
+  const n = readPositiveEnvMs(
+    'OPENCLAUDE_RETRY_WATCHDOG_USAGE_LIMIT_RECHECK_MS',
+  )
+  return n === null
+    ? null
+    : Math.min(Math.max(n, RECHECK_MS_MIN), RECHECK_MS_MAX)
+}
+
+function readWatchdogMaxWaitMs(): number | null {
+  return readPositiveEnvMs('OPENCLAUDE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS')
+}
 // Exposed for unit-test assertion only. The persistent retry cap itself is
 // driven by isPersistentRetryEnabled() — there is no runtime override seam
 // (tests must enable UNATTENDED_RETRY via `bun test --feature=UNATTENDED_RETRY`
-// and set CLAUDE_CODE_UNATTENDED_RETRY to exercise this path).
+// and set OPENCLAUDE_UNATTENDED_RETRY to exercise this path).
 export { PERSISTENT_MAX_ATTEMPTS as _PERSISTENT_MAX_ATTEMPTS_FOR_TEST, isPersistentRetryEnabled }
 
 function isPersistentRetryEnabled(): boolean {
   return feature('UNATTENDED_RETRY')
-    ? isEnvTruthy(process.env.CLAUDE_CODE_UNATTENDED_RETRY)
+    ? isEnvTruthy(process.env.OPENCLAUDE_UNATTENDED_RETRY) ||
+        isEnvTruthy(process.env.OPENCLAUDE_RETRY_WATCHDOG)
     : false
 }
 
-function isQuotaExhausted(error: any): boolean {
-  const msg = (error?.message || '').toLowerCase()
+function isQuotaExhausted(error: unknown): boolean {
+  const errObj = error as { message?: unknown; status?: unknown } | null | undefined
+  // Routing metadata is not evidence of provider quota exhaustion. Keep the
+  // category and provider text, without changing the original error message.
+  const msg = String(errObj?.message ?? '')
+    .replace(/(\[openai_category=[a-z_]+),host=[A-Za-z0-9.\-:]+]/g, '$1]')
+    .toLowerCase()
+  const status = errObj?.status
+
+  // OpenRouter (and other gateways) return 402 with instructions to adjust max_tokens.
+  // If the 402 is retryable via token adjustment, do not treat it as exhausted.
+  if (status === 402 && error instanceof APIError && parseOpenRouterAffordableMaxTokensError(error) !== undefined) {
+    return false
+  }
 
   return (
-    error?.status === 429 &&
-    (msg.includes('limit: 0') || msg.includes('exceeded your current quota'))
+    status === 402 ||
+    msg.includes('quota_exhausted') ||
+    ((status === 429 || status === 403 || status === 400) &&
+      (msg.includes('limit: 0') ||
+        msg.includes('exceeded your current quota') ||
+        msg.includes('credit') ||
+        msg.includes('billing') ||
+        msg.includes('payment required') ||
+        msg.includes('usage limit') ||
+        msg.includes('allotment') ||
+        msg.includes('quota')))
   )
 }
 
@@ -210,6 +266,8 @@ export async function* withRetry<T>(
   let consecutive529Errors = options.initialConsecutive529Errors ?? 0
   let lastError: unknown
   let persistentAttempt = 0
+  let recheckWaitedMs = 0
+  let recheckWindowMs = 0
   for (let attempt = 1; attempt <= maxRetries + 1; attempt++) {
     if (options.signal?.aborted) {
       throw new APIUserAbortError()
@@ -277,20 +335,45 @@ export async function* withRetry<T>(
       return await operation(client, attempt, retryContext)
     } catch (error) {
       lastError = error
+      if (
+        error instanceof APIUserAbortError &&
+        options.signal?.aborted &&
+        isExpectedSideTaskAbortReason(options.signal.reason)
+      ) {
+        logForDebugging(
+          `Expected side-task API abort (${normalizeAbortReason(options.signal.reason)}): ${errorMessage(error)}`,
+        )
+        throw new CannotRetryError(error, retryContext)
+      }
       logForDebugging(
         `API error (attempt ${attempt}/${maxRetries + 1}): ${error instanceof APIError ? `${error.status} ${error.message}` : errorMessage(error)}`,
         { level: 'error' },
       )
-        if (isQuotaExhausted(error)) {
-          throw new CannotRetryError(
-            new Error(
-              'API quota exhausted or not enabled.\n' +
-              'Fix:\n' +
-              '- Enable billing for your provider\n' +
-              '- Or switch provider via /provider',
-            ),
-            retryContext,
-          );
+      // OpenCode Go quota exhaustion is terminal and carries a specific,
+      // actionable assistant message (subscribe / reset timing). Throw here -
+      // before the fast-mode 429 fallback below - so fast mode can't retry or
+      // cooldown a quota-exhausted subscription. Wrapping the original
+      // APIError preserves the OpenCode Go message via
+      // getAssistantMessageFromError instead of the generic guidance.
+      if (isOpenCodeGoQuotaError(error)) {
+        throw new CannotRetryError(error, retryContext)
+      }
+      if (
+        error instanceof APIError &&
+        extractOpenAICategoryMarker(error.message) === 'quota_exhausted'
+      ) {
+        throw new CannotRetryError(error, retryContext)
+      }
+      if (isQuotaExhausted(error)) {
+        throw new CannotRetryError(
+          new Error(
+            'API quota exhausted or not enabled.\n' +
+            'Fix:\n' +
+            '- Enable billing for your provider\n' +
+            '- Or switch provider via /provider',
+          ),
+          retryContext,
+        )
       }
       // Fast mode fallback: on 429/529, either wait and retry (short delays)
       // or fall back to standard speed (long delays) to avoid cache thrashing.
@@ -508,22 +591,58 @@ export async function* withRetry<T>(
       const retryAfter = getRetryAfter(error)
       let delayMs: number
       if (persistent && error instanceof APIError && error.status === 429) {
-        persistentAttempt++
         // Window-based limits (e.g. 5hr Max/Pro) include a reset timestamp.
         // Wait until reset rather than polling every 5 min uselessly.
         const resetDelay = getRateLimitResetDelayMs(error)
-        delayMs =
-          resetDelay ??
-          Math.min(
-            getRetryDelay(
-              persistentAttempt,
-              retryAfter,
-              PERSISTENT_MAX_BACKOFF_MS,
-            ),
-            PERSISTENT_RESET_CAP_MS,
+        const maxWaitMs = readWatchdogMaxWaitMs()
+        if (maxWaitMs !== null && resetDelay !== null) {
+          // Compare against the advertised reset, not the capped sleep.
+          // A reset beyond maxWaitMs must end the request even when the
+          // per-attempt cap would shrink the wait below that limit.
+          const advertisedDelay = getRateLimitResetDelayMs(
+            error,
+            Number.POSITIVE_INFINITY,
           )
+          if (advertisedDelay !== null && advertisedDelay > maxWaitMs) {
+            throw new CannotRetryError(error, retryContext)
+          }
+        }
+        // The recheck interval caps the wait so the next attempt acts as the
+        // check for a limit lifted before its advertised reset.
+        const recheckMs = readWatchdogRecheckMs()
+        if (resetDelay !== null && recheckMs !== null && recheckMs < resetDelay) {
+          // Early rechecks are polling, not real retries. Charge one
+          // persistent attempt once the accumulated polls span the
+          // advertised window. The window is fixed at first sighting:
+          // resetDelay shrinks with each response, so comparing against it
+          // would charge the attempt at the window's midpoint.
+          if (recheckWindowMs === 0) recheckWindowMs = resetDelay
+          recheckWaitedMs += recheckMs
+          if (recheckWaitedMs >= recheckWindowMs) {
+            persistentAttempt++
+            recheckWaitedMs = 0
+            recheckWindowMs = 0
+          }
+          delayMs = recheckMs
+        } else {
+          persistentAttempt++
+          recheckWaitedMs = 0
+          recheckWindowMs = 0
+          delayMs =
+            resetDelay ??
+            Math.min(
+              getRetryDelay(
+                persistentAttempt,
+                retryAfter,
+                PERSISTENT_MAX_BACKOFF_MS,
+              ),
+              PERSISTENT_RESET_CAP_MS,
+            )
+        }
       } else if (persistent) {
         persistentAttempt++
+        recheckWaitedMs = 0
+        recheckWindowMs = 0
         // Retry-After is a server directive and bypasses maxDelayMs inside
         // getRetryDelay (intentional — honoring it is correct). Cap at the
         // 6hr reset-cap here so a pathological header can't wait unbounded.
@@ -742,7 +861,7 @@ function isOAuthTokenRevokedError(error: unknown): boolean {
 }
 
 function isBedrockAuthError(error: unknown): boolean {
-  if (isEnvTruthy(process.env.CLAUDE_CODE_USE_BEDROCK)) {
+  if (isEnvTruthy(process.env.OPENCLAUDE_USE_BEDROCK)) {
     // AWS libs reject without an API call if .aws holds a past Expiration value
     // otherwise, API calls that receive expired tokens give generic 403
     // "The security token included in the request is invalid"
@@ -781,7 +900,7 @@ function isGoogleAuthLibraryCredentialError(error: unknown): boolean {
 }
 
 function isVertexAuthError(error: unknown): boolean {
-  if (isEnvTruthy(process.env.CLAUDE_CODE_USE_VERTEX)) {
+  if (isEnvTruthy(process.env.OPENCLAUDE_USE_VERTEX)) {
     // SDK-level: google-auth-library fails in prepareOptions() before the HTTP call
     if (isGoogleAuthLibraryCredentialError(error)) {
       return true
@@ -812,6 +931,17 @@ function shouldRetry(error: APIError, persistentRetryEnabled: boolean): boolean 
     return false
   }
 
+  if (isOpenAIRequestNonReplayable(error)) {
+    return false
+  }
+
+  // OpenCode Go subscription quota exhaustion is terminal — retrying burns
+  // the same 429 and confuses the user with repeated "mysterious stop"
+  // failures. getAssistantMessageFromError surfaces the actionable message.
+  if (isOpenCodeGoQuotaError(error)) {
+    return false
+  }
+
   // Persistent mode: 429/529 always retryable, bypass subscriber gates and
   // x-should-retry header.
   if (persistentRetryEnabled && isTransientCapacityError(error)) {
@@ -837,12 +967,18 @@ function shouldRetry(error: APIError, persistentRetryEnabled: boolean): boolean 
     return false
   }
 
+  // Decide classified provider throttles before native auth/overload
+  // shortcuts, which can intentionally bypass the normal header gate.
+  if (error.status === 403 && openAICategory === 'rate_limited') {
+    return error.headers?.get('x-should-retry') !== 'false' && !isQuotaExhausted(error)
+  }
+
   // CCR mode: auth is via infrastructure-provided JWTs, so a 401/403 is a
   // transient blip (auth service flap, network hiccup) rather than bad
   // credentials. Bypass x-should-retry:false — the server assumes we'd retry
   // the same bad key, but our key is fine.
   if (
-    isEnvTruthy(process.env.CLAUDE_CODE_REMOTE) &&
+    isEnvTruthy(process.env.OPENCLAUDE_REMOTE) &&
     (error.status === 401 || error.status === 403)
   ) {
     return true
@@ -956,8 +1092,10 @@ function validateRetryAttemptsEnvVar(
   if (!value) {
     return DEFAULT_MAX_RETRIES
   }
-  const parsed = parseInt(value, 10)
-  if (isNaN(parsed) || parsed < 0) {
+  const normalized = value.trim()
+  const isDecimalInteger = /^\d+$/.test(normalized)
+  const parsed = isDecimalInteger ? Number(normalized) : Number.NaN
+  if (!Number.isFinite(parsed)) {
     logForDebugging(
       `${envVarName} Invalid value "${value}" (using default: ${DEFAULT_MAX_RETRIES})`,
     )
@@ -1006,7 +1144,10 @@ export function parseOpenAIDuration(s: string): number | null {
   return total > 0 ? total : null
 }
 
-export function getRateLimitResetDelayMs(error: APIError): number | null {
+export function getRateLimitResetDelayMs(
+  error: APIError,
+  capMs = PERSISTENT_RESET_CAP_MS,
+): number | null {
   const provider = getAPIProvider()
 
   if (provider === 'firstParty') {
@@ -1016,7 +1157,7 @@ export function getRateLimitResetDelayMs(error: APIError): number | null {
     if (!Number.isFinite(resetUnixSec)) return null
     const delayMs = resetUnixSec * 1000 - Date.now()
     if (delayMs <= 0) return null
-    return Math.min(delayMs, PERSISTENT_RESET_CAP_MS)
+    return Math.min(delayMs, capMs)
   }
 
   if (provider === 'openai' || provider === 'codex' || provider === 'github') {
@@ -1027,9 +1168,11 @@ export function getRateLimitResetDelayMs(error: APIError): number | null {
     if (reqMs === null && tokMs === null) return null
     // Use the larger delay so we don't retry before both limits reset
     const delayMs = Math.max(reqMs ?? 0, tokMs ?? 0)
-    return Math.min(delayMs, PERSISTENT_RESET_CAP_MS)
+    return Math.min(delayMs, capMs)
   }
 
   // bedrock, vertex, foundry, gemini — no standard reset header
   return null
 }
+
+export { shouldRetry }

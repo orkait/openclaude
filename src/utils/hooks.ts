@@ -120,6 +120,7 @@ import type {
   SkillHookMatcher,
 } from './settings/types.js'
 import { getHookDisplayText } from './hooks/hooksSettings.js'
+import { getWindowsBashHookCommand } from './hooks/windowsBashCommand.js'
 import { logForDebugging } from './debug.js'
 import { logForDiagnosticsNoPII } from './diagLogs.js'
 import { firstLineOf } from './stringUtils.js'
@@ -363,7 +364,7 @@ async function dispatchHookChainFromHookRuntime(args: {
  */
 const SESSION_END_HOOK_TIMEOUT_MS_DEFAULT = 1500
 export function getSessionEndHookTimeoutMs(): number {
-  const raw = process.env.CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS
+  const raw = process.env.OPENCLAUDE_SESSIONEND_HOOKS_TIMEOUT_MS
   const parsed = raw ? parseInt(raw, 10) : NaN
   return Number.isFinite(parsed) && parsed > 0
     ? parsed
@@ -536,6 +537,7 @@ export interface HookResult {
   additionalContext?: string
   initialUserMessage?: string
   updatedInput?: Record<string, unknown>
+  updatedToolOutput?: unknown
   updatedMCPToolOutput?: unknown
   permissionRequestResult?: PermissionRequestResult
   elicitationResponse?: ElicitationResponse
@@ -576,6 +578,7 @@ export type AggregatedHookResult = {
   additionalContexts?: string[]
   initialUserMessage?: string
   updatedInput?: Record<string, unknown>
+  updatedToolOutput?: unknown
   updatedMCPToolOutput?: unknown
   permissionRequestResult?: PermissionRequestResult
   watchPaths?: string[]
@@ -851,8 +854,12 @@ function processHookJSONOutput({
         break
       case 'PostToolUse':
         result.additionalContext = json.hookSpecificOutput.additionalContext
-        // Extract updatedMCPToolOutput if provided
-        if (json.hookSpecificOutput.updatedMCPToolOutput) {
+        // Extract generic tool-output replacement first. The legacy MCP-only
+        // alias remains accepted for existing hooks.
+        if (json.hookSpecificOutput.updatedToolOutput !== undefined) {
+          result.updatedToolOutput = json.hookSpecificOutput.updatedToolOutput
+        }
+        if (json.hookSpecificOutput.updatedMCPToolOutput !== undefined) {
           result.updatedMCPToolOutput =
             json.hookSpecificOutput.updatedMCPToolOutput
         }
@@ -950,7 +957,7 @@ function processHookJSONOutput({
  *
  * Shell resolution: hook.shell → 'bash'. PowerShell hooks spawn pwsh
  * with -NoProfile -NonInteractive -Command and skip bash-specific prep
- * (POSIX path conversion, .sh auto-prepend, CLAUDE_CODE_SHELL_PREFIX).
+ * (POSIX path conversion, .sh auto-prepend, OPENCLAUDE_SHELL_PREFIX).
  * See docs/design/ps-shell-selection.md §5.1.
  */
 async function execCommandHook(
@@ -963,6 +970,7 @@ async function execCommandHook(
   hookIndex?: number,
   pluginRoot?: string,
   pluginId?: string,
+  pluginOptionDefaults?: PluginHookMatcher['pluginOptionDefaults'],
   skillRoot?: string,
   forceSyncExecution?: boolean,
   requestPrompt?: (request: PromptRequest) => Promise<PromptResponse>,
@@ -1057,7 +1065,7 @@ async function execCommandHook(
       command = command.replace(/\$\{CLAUDE_PLUGIN_DATA\}/g, () => dataPath)
     }
     if (pluginId) {
-      pluginOpts = loadPluginOptions(pluginId)
+      pluginOpts = { ...pluginOptionDefaults, ...loadPluginOptions(pluginId) }
       // Throws if a referenced key is missing — that means the hook uses a key
       // that's either not declared in manifest.userConfig or not yet configured.
       // Caught upstream like any other hook exec failure.
@@ -1068,19 +1076,17 @@ async function execCommandHook(
   // On Windows (bash only), auto-prepend `bash` for .sh scripts so they
   // execute instead of opening in the default file handler. PowerShell
   // runs .ps1 files natively — no prepend needed.
-  if (isWindows && !isPowerShell && command.trim().match(/\.sh(\s|$|")/)) {
-    if (!command.trim().startsWith('bash ')) {
-      command = `bash ${command}`
-    }
+  if (isWindows && !isPowerShell) {
+    command = getWindowsBashHookCommand(command)
   }
 
-  // CLAUDE_CODE_SHELL_PREFIX wraps the command via POSIX quoting
+  // OPENCLAUDE_SHELL_PREFIX wraps the command via POSIX quoting
   // (formatShellPrefixCommand uses shell-quote). This makes no sense for
   // PowerShell — see design §8.1. For now PS hooks ignore the prefix;
-  // a CLAUDE_CODE_PS_SHELL_PREFIX (or shell-aware prefix) is a follow-up.
+  // an OPENCLAUDE_PS_SHELL_PREFIX (or shell-aware prefix) is a follow-up.
   const finalCommand =
-    !isPowerShell && process.env.CLAUDE_CODE_SHELL_PREFIX
-      ? formatShellPrefixCommand(process.env.CLAUDE_CODE_SHELL_PREFIX, command)
+    !isPowerShell && process.env.OPENCLAUDE_SHELL_PREFIX
+      ? formatShellPrefixCommand(process.env.OPENCLAUDE_SHELL_PREFIX, command)
       : command
 
   const hookTimeoutMs = hook.timeout
@@ -1655,6 +1661,7 @@ type MatchedHook = {
   hook: HookCommand | HookCallback | FunctionHook
   pluginRoot?: string
   pluginId?: string
+  pluginOptionDefaults?: PluginHookMatcher['pluginOptionDefaults']
   skillRoot?: string
   hookSource?: string
 }
@@ -1926,6 +1933,8 @@ export async function getMatchingHooks(
         hook,
         pluginRoot,
         pluginId,
+        pluginOptionDefaults:
+          'pluginRoot' in matcher ? matcher.pluginOptionDefaults : undefined,
         skillRoot,
         hookSource,
       }))
@@ -2201,7 +2210,7 @@ async function* executeHooks({
     return
   }
 
-  if (isEnvTruthy(process.env.CLAUDE_CODE_SIMPLE)) {
+  if (isEnvTruthy(process.env.OPENCLAUDE_SIMPLE)) {
     return
   }
 
@@ -2363,7 +2372,7 @@ async function* executeHooks({
 
   // Run all hooks in parallel with individual timeouts
   const hookPromises = matchingHooks.map(async function* (
-    { hook, pluginRoot, pluginId, skillRoot },
+    { hook, pluginRoot, pluginId, pluginOptionDefaults, skillRoot },
     hookIndex,
   ): AsyncGenerator<HookResult> {
     if (hook.type === 'callback') {
@@ -2677,6 +2686,7 @@ async function* executeHooks({
         hookIndex,
         pluginRoot,
         pluginId,
+        pluginOptionDefaults,
         skillRoot,
         forceSyncExecution,
         boundRequestPrompt,
@@ -2966,8 +2976,24 @@ async function* executeHooks({
   for await (const result of all(hookPromises)) {
     outcomes[result.outcome]++
 
+    // undefined means absence; false, null, and empty outputs can replace
+    // the result. Prefer the generic replacement over the legacy MCP alias.
+    const outputReplacement = result.updatedToolOutput !== undefined
+      ? { updatedToolOutput: result.updatedToolOutput }
+      : result.updatedMCPToolOutput !== undefined
+        ? { updatedMCPToolOutput: result.updatedMCPToolOutput }
+        : undefined
+    if (outputReplacement) {
+      logForDebugging(
+        `Hook ${hookEvent} (${getHookDisplayText(result.hook)}) replaced tool output`,
+      )
+    }
+
     // Check for preventContinuation early
     if (result.preventContinuation) {
+      // The PostToolUse consumer stops reading after this signal. Publish the
+      // replacement from the same response before it makes that decision.
+      if (outputReplacement) yield outputReplacement
       logForDebugging(
         `Hook ${hookEvent} (${getHookDisplayText(result.hook)}) requested preventContinuation`,
       )
@@ -3029,14 +3055,8 @@ async function* executeHooks({
       }
     }
 
-    // Yield updatedMCPToolOutput if provided (from PostToolUse hooks)
-    if (result.updatedMCPToolOutput) {
-      logForDebugging(
-        `Hook ${hookEvent} (${getHookDisplayText(result.hook)}) replaced MCP tool output`,
-      )
-      yield {
-        updatedMCPToolOutput: result.updatedMCPToolOutput,
-      }
+    if (outputReplacement && !result.preventContinuation) {
+      yield outputReplacement
     }
 
     // Check for permission behavior with precedence: deny > ask > allow
@@ -3235,7 +3255,7 @@ async function executeHooksOutsideREPL({
   signal?: AbortSignal
   timeoutMs: number
 }): Promise<HookOutsideReplResult[]> {
-  if (isEnvTruthy(process.env.CLAUDE_CODE_SIMPLE)) {
+  if (isEnvTruthy(process.env.OPENCLAUDE_SIMPLE)) {
     return []
   }
 
@@ -3304,7 +3324,7 @@ async function executeHooksOutsideREPL({
 
   // Run all hooks in parallel with individual timeouts
   const hookPromises = matchingHooks.map(
-    async ({ hook, pluginRoot, pluginId }, hookIndex) => {
+    async ({ hook, pluginRoot, pluginId, pluginOptionDefaults }, hookIndex) => {
       // Handle callback hooks
       if (hook.type === 'callback') {
         const callbackTimeoutMs = hook.timeout ? hook.timeout * 1000 : timeoutMs
@@ -3515,6 +3535,7 @@ async function executeHooksOutsideREPL({
           hookIndex,
           pluginRoot,
           pluginId,
+          pluginOptionDefaults,
         )
 
         // Clear timeout if hook completes
@@ -3918,7 +3939,7 @@ export async function* executeStopHooks(
         hook_event_name: 'SubagentStop',
         stop_hook_active: stopHookActive,
         agent_id: subagentId,
-        agent_transcript_path: getAgentTranscriptPath(subagentId),
+        agent_transcript_path: toolUseContext?.getAgentTranscriptPath?.(subagentId) ?? getAgentTranscriptPath(subagentId),
         agent_type: agentType ?? '',
         last_assistant_message: lastAssistantText,
       }
@@ -5204,9 +5225,11 @@ export function hasWorktreeCreateHook(): boolean {
  */
 export async function executeWorktreeCreateHook(
   name: string,
+  options?: { cwd?: string },
 ): Promise<{ worktreePath: string }> {
   const hookInput = {
     ...createBaseHookInput(undefined),
+    ...(options?.cwd ? { cwd: options.cwd } : {}),
     hook_event_name: 'WorktreeCreate' as const,
     name,
   }
