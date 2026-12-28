@@ -49,7 +49,7 @@ describe('resolveCodexApiCredentials with secure storage', () => {
       await importFreshProviderConfig('codex-secure-storage')
 
     const credentials = resolveCodexApiCredentials({} as NodeJS.ProcessEnv)
-    expect(credentials.apiKey).toBe('codex-api-key-token')
+    expect(credentials.apiKey).toBe('header.payload.signature')
     expect(credentials.accountId).toBe('acct_secure')
     expect(credentials.source).toBe('secure-storage')
   })
@@ -155,7 +155,7 @@ describe('resolveCodexApiCredentials with secure storage', () => {
       await importFreshProviderConfig('codex-secure-storage-no-auth-io')
 
     const credentials = resolveCodexApiCredentials({} as NodeJS.ProcessEnv)
-    expect(credentials.apiKey).toBe('codex-api-key-token')
+    expect(credentials.apiKey).toBe('header.payload.signature')
     expect(credentials.accountId).toBe('acct_secure')
     expect(credentials.source).toBe('secure-storage')
   })

@@ -88,6 +88,14 @@ Use `/model` to select a specific model, including `gpt-6.3-astra`, `gpt-6.2-sol
 [Codex plan and workspace](https://developers.openai.com/codex/models/).
 `codexspark` maps to GPT-5.3 Codex Spark for faster loops.
 
+For the built-in GPT-6 models and GPT-5.6 Luna, OpenClaude uses the
+[Codex 0.180.0 Responses protocol](https://github.com/openai/codex/releases/tag/rust-v0.180.0).
+It opens a WebSocket first and falls back to HTTP streaming if the connection
+fails before submission. A disconnect after submission surfaces an error.
+The protocol version is independent of the OpenClaude release number.
+The client identifies itself as OpenClaude and uses the ChatGPT access token
+and account ID for the Codex endpoint.
+
 With the OpenAI provider, bare GPT-6 IDs use the public API. Select a Codex
 profile to use those IDs with ChatGPT credentials instead.
 
