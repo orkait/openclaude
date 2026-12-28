@@ -8,13 +8,129 @@
  * - src/ path aliases
  */
 
-import { readFileSync } from 'fs'
+import { existsSync, readFileSync, rmSync } from 'fs'
+import { createRequire } from 'module'
+import { dirname, join } from 'path'
 import { noTelemetryPlugin } from './no-telemetry-plugin'
 import { CLI_EXTERNALS, SDK_EXTERNALS } from './externals.js'
+import { packageVscodeExtension } from './package-vscode-extension.js'
 import { canonicalStub, collectBundleStubs } from './stubMarkerGuard.js'
 
+const nodeRequire = createRequire(import.meta.url)
 const pkg = JSON.parse(readFileSync('./package.json', 'utf-8'))
 const version = pkg.version
+// The CLI ships the first-party VS Code extension as a VSIX so it can install
+// OpenClaude's companion extension instead of Anthropic's
+// `anthropic.claude-code` extension. Bake the extension version in for the
+// installed-version comparison. Trimmed workspaces may omit the extension.
+const VSCODE_EXTENSION_DIR = './vscode-extension/openclaude-vscode'
+const VSCODE_EXTENSION_VSIX = './dist/openclaude-vscode.vsix'
+
+type VscodeExtensionManifest =
+  | { status: 'ok'; version: string }
+  | { status: 'missing' }
+  | { status: 'invalid'; error: Error }
+
+function readVscodeExtensionManifest(): VscodeExtensionManifest {
+  const manifestPath = join(VSCODE_EXTENSION_DIR, 'package.json')
+  let raw: string
+  try {
+    raw = readFileSync(manifestPath, 'utf-8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return { status: 'missing' }
+    }
+    return { status: 'invalid', error: error as Error }
+  }
+
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch (error) {
+    return { status: 'invalid', error: error as Error }
+  }
+
+  const version = (parsed as { version?: unknown } | null)?.version
+  if (typeof version !== 'string' || version.length === 0) {
+    return {
+      status: 'invalid',
+      error: new Error(`${manifestPath} must declare a string version`),
+    }
+  }
+  return { status: 'ok', version }
+}
+
+// The CLI discovers its companion by filename. Invalidate the previous build
+// before writing a new CLI, even if packaging will be skipped or fail.
+rmSync(VSCODE_EXTENSION_VSIX, { force: true })
+const vscodeExtensionManifest = readVscodeExtensionManifest()
+const vscodeExtensionVersion =
+  vscodeExtensionManifest.status === 'ok'
+    ? vscodeExtensionManifest.version
+    : null
+// Baked into the update hints and the doctor checks, so it has to be the
+// name the tarball is actually published under — derive it instead of
+// repeating it.
+const packageName = pkg.name
+const reactPackageDir = dirname(nodeRequire.resolve('react/package.json'))
+const reactReconcilerPackageDir = dirname(
+  nodeRequire.resolve('react-reconciler/package.json'),
+)
+const schedulerPackageDir = dirname(nodeRequire.resolve('scheduler/package.json'))
+const productionReactModules = new Map<string, string>([
+  ['react', join(reactPackageDir, 'cjs/react.production.js')],
+  [
+    'react/jsx-runtime',
+    join(reactPackageDir, 'cjs/react-jsx-runtime.production.js'),
+  ],
+  // NOT react-jsx-dev-runtime.production.js: that file exports
+  // `jsxDEV: undefined` on purpose (production code is expected to use the
+  // non-dev transform), but Bun transpiles our JSX to jsxDEV() calls, so the
+  // real production file would leave every component invoking undefined()
+  // and the UI would never render. The shim dispatches to production
+  // jsx/jsxs; its own `react/jsx-runtime` import is remapped by this plugin.
+  [
+    'react/jsx-dev-runtime',
+    join(import.meta.dir, 'reactJsxDevRuntimeProductionShim.js'),
+  ],
+  [
+    'react-reconciler',
+    join(reactReconcilerPackageDir, 'cjs/react-reconciler.production.js'),
+  ],
+  [
+    'react-reconciler/constants.js',
+    join(
+      reactReconcilerPackageDir,
+      'cjs/react-reconciler-constants.production.js',
+    ),
+  ],
+  ['scheduler', join(schedulerPackageDir, 'cjs/scheduler.production.js')],
+])
+
+for (const [specifier, resolvedPath] of productionReactModules) {
+  if (!existsSync(resolvedPath)) {
+    throw new Error(
+      `productionReactPlugin: expected production file for "${specifier}" not found at ${resolvedPath}. ` +
+        'The installed React package layout may have changed.',
+    )
+  }
+}
+
+const productionReactPlugin = {
+  name: 'production-react-bundle',
+  setup(build) {
+    build.onResolve(
+      {
+        filter:
+          /^(react|react\/jsx-runtime|react\/jsx-dev-runtime|react-reconciler|react-reconciler\/constants\.js|scheduler)$/,
+      },
+      args => {
+        const path = productionReactModules.get(args.path)
+        return path ? { path } : null
+      },
+    )
+  },
+}
 
 // Feature flags for the open build.
 // Most Anthropic-internal features stay off; open-build features can be
@@ -37,6 +153,9 @@ const featureFlags: Record<string, boolean> = {
   CHICAGO_MCP: false,             // Computer-use MCP (native Swift modules stubbed)
   COWORKER_TYPE_TELEMETRY: false, // Telemetry for agent/coworker type classification
   MCP_SKILLS: true,               // Dynamic MCP skill discovery via skill:// resources
+
+  // ── Disabled by default, opt-in via runtime env var ─────────────────
+  REPO_MAP: false,                // Auto-injected codebase intelligence repo-map; users opt in with REPO_MAP=1 (the runtime gate in src/context.ts honors the env var even when this flag is false)
 
   // ── Enabled: upstream defaults ──────────────────────────────────────
   COORDINATOR_MODE: true,             // Multi-agent coordinator with worker delegation
@@ -62,6 +181,20 @@ const featureFlags: Record<string, boolean> = {
   VERIFICATION_AGENT: true,           // Built-in read-only agent for test/verification
   PROMPT_CACHE_BREAK_DETECTION: true, // Detect & log unexpected prompt cache invalidations
   HOOK_PROMPTS: true,                 // Allow tools to request interactive user prompts
+  CONVERSATION_ARC: true,             // Conversation arc tracking (goals/decisions/phases)
+  UNATTENDED_RETRY: true,             // Usage-limit-aware persistent retry for unattended runs; opt-in via OPENCLAUDE_UNATTENDED_RETRY or OPENCLAUDE_RETRY_WATCHDOG at runtime
+  TREE_SITTER_BASH: true,             // AST-based bash command analysis (pure-TS parser, no native dep)
+  BASH_CLASSIFIER: true,              // Bash(prompt: ...) natural-language permission rules via side-model classifier; opt-out via OPENCLAUDE_DISABLE_BASH_CLASSIFIER
+  POWERSHELL_AUTO_MODE: true,         // Include PowerShell prompt rules in classifier input
+  HOOK_CHAINS: true,                  // Chained hook evaluation and action dispatch on PostToolUseFailure/TaskCompleted; opt-in via OPENCLAUDE_ENABLE_HOOK_CHAINS
+  MCP_RICH_OUTPUT: true,              // Rich MCP tool output rendering (unwrapped JSON, linkified URLs)
+  COMPACTION_REMINDERS: true,         // compaction_reminder attachment nudging post-compact continuation
+  NEW_INIT: true,                     // /init AGENTS.md onboarding; opt-in via USER_TYPE=ant or OPENCLAUDE_NEW_INIT
+  STREAMLINED_OUTPUT: true,           // Streamlined stream-json output transformer; opt-in via OPENCLAUDE_STREAMLINED_OUTPUT
+  AGENT_MEMORY_SNAPSHOT: false,       // Deferred: SnapshotUpdateDialog is a stub that never resolves, so --agent startup would hang waiting on it
+  LODESTONE: true,                    // claude-cli:// deep links: OS protocol registration + --handle-uri entry; opt-out via disableDeepLinkRegistration setting
+  AUTO_THEME: true,                   // Live light/dark switching via OSC 11 polling while theme is 'auto'
+  SKILL_IMPROVEMENT: true,            // Post-sampling hook that proposes skill file rewrites; opt-in via OPENCLAUDE_SKILL_IMPROVEMENT
 }
 
 // ── Pre-process: replace feature() calls with boolean literals ──────
@@ -136,16 +269,20 @@ result = await Bun.build({
     'MACRO.DISPLAY_VERSION': JSON.stringify(version),
     'MACRO.BUILD_TIME': JSON.stringify(new Date().toISOString()),
     'MACRO.ISSUES_EXPLAINER':
-      JSON.stringify('report the issue at https://github.com/Gitlawb/openclaude/issues'),
+      JSON.stringify('report the issue at https://github.com/Twigpine/openclaude/issues'),
     'MACRO.FEEDBACK_CHANNEL':
-      JSON.stringify('https://github.com/Gitlawb/openclaude/issues'),
-    'MACRO.PACKAGE_URL': JSON.stringify('@gitlawb/openclaude'),
+      JSON.stringify('https://github.com/Twigpine/openclaude/issues'),
+    'MACRO.PACKAGE_URL': JSON.stringify(packageName),
     'MACRO.NATIVE_PACKAGE_URL': 'undefined',
     'MACRO.VERSION_CHANGELOG': 'undefined',
+    'MACRO.OPENCLAUDE_VSCODE_EXTENSION_VERSION': JSON.stringify(
+      vscodeExtensionVersion,
+    ),
   },
   plugins: [
     noTelemetryPlugin,
     featureFlagPreprocessPlugin,
+    productionReactPlugin,
     {
       name: 'bun-bundle-shim',
       setup(build) {
@@ -478,12 +615,15 @@ sdkResult = await Bun.build({
     'MACRO.DISPLAY_VERSION': JSON.stringify(version),
     'MACRO.BUILD_TIME': JSON.stringify(new Date().toISOString()),
     'MACRO.ISSUES_EXPLAINER':
-      JSON.stringify('report the issue at https://github.com/Gitlawb/openclaude/issues'),
+      JSON.stringify('report the issue at https://github.com/Twigpine/openclaude/issues'),
     'MACRO.FEEDBACK_CHANNEL':
-      JSON.stringify('https://github.com/Gitlawb/openclaude/issues'),
-    'MACRO.PACKAGE_URL': JSON.stringify('@gitlawb/openclaude'),
+      JSON.stringify('https://github.com/Twigpine/openclaude/issues'),
+    'MACRO.PACKAGE_URL': JSON.stringify(packageName),
     'MACRO.NATIVE_PACKAGE_URL': 'undefined',
     'MACRO.VERSION_CHANGELOG': 'undefined',
+    'MACRO.OPENCLAUDE_VSCODE_EXTENSION_VERSION': JSON.stringify(
+      vscodeExtensionVersion,
+    ),
   },
   // External: everything TUI-related + native modules
   external: SDK_EXTERNALS,
@@ -895,6 +1035,40 @@ if (!sdkResult.success) {
 
 } finally {
   console.log(`  🔄 feature-flags: transformed ${featureFlagTransformedFiles.size} files during bundling`)
+}
+
+// ── Package the first-party VS Code extension ─────────────────────────────
+// Shipped beside the CLI bundle and installed from disk at startup. This is
+// what lets the CLI install OpenClaude's extension instead of reaching for
+// Anthropic's `anthropic.claude-code` extension from the Marketplace.
+if (result?.success && sdkResult?.success) {
+  if (!vscodeExtensionVersion) {
+    if (vscodeExtensionManifest.status === 'invalid') {
+      console.error('\n❌ Cannot package the VS Code extension:')
+      console.error(vscodeExtensionManifest.error)
+      process.exitCode = 1
+    } else {
+      console.warn(
+        `⚠ Skipping VS Code extension packaging: ${VSCODE_EXTENSION_DIR}/package.json was not found`,
+      )
+    }
+  } else {
+    try {
+      const packaged = packageVscodeExtension({
+        extensionDir: VSCODE_EXTENSION_DIR,
+        outFile: VSCODE_EXTENSION_VSIX,
+      })
+      console.log(
+        `✓ Packaged ${packaged.id}@${packaged.version} → dist/openclaude-vscode.vsix`,
+      )
+    } catch (error) {
+      // A failed write can leave a partial archive at the install path.
+      rmSync(VSCODE_EXTENSION_VSIX, { force: true })
+      console.error('\n❌ Failed to package the VS Code extension:')
+      console.error(error)
+      process.exitCode = 1
+    }
+  }
 }
 
 // ── Validate SDK bundle for React/Ink leakage ──────────────────────────────

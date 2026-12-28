@@ -9,6 +9,7 @@ import {
   consumePostCompaction,
   getIsNonInteractiveSession,
   getLastApiCompletionTimestamp,
+  getSessionId,
   getTeleportedSessionInfo,
   markFirstTeleportMessageLogged,
   setLastApiCompletionTimestamp,
@@ -19,8 +20,14 @@ import type { AssistantMessage } from 'src/types/message.js'
 import { logForDebugging } from 'src/utils/debug.js'
 import type { EffortLevel } from 'src/utils/effort.js'
 import { logError } from 'src/utils/log.js'
-import { getAPIProviderForStatsig } from 'src/utils/model/providers.js'
+import {
+  getAPIProvider,
+  getAPIProviderForStatsig,
+} from 'src/utils/model/providers.js'
+import { isTelemetryEnabled, logOTelEvent } from 'src/utils/telemetry/events.js'
 import type { PermissionMode } from 'src/utils/permissions/PermissionMode.js'
+import { hasPrintFlag } from 'src/utils/printFlag.js'
+import { redactSensitiveInfo, redactUrlForDisplay } from 'src/utils/redaction.js'
 import { jsonStringify } from 'src/utils/slowOperations.js'
 import type { NonNullableUsage } from '../../entrypoints/sdk/sdkUtilityTypes.js'
 import { consumeInvokingRequestId } from '../../utils/agentContext.js'
@@ -136,8 +143,10 @@ function getAnthropicEnvMetadata() {
   return {
     ...(process.env.ANTHROPIC_BASE_URL
       ? {
-          baseUrl: process.env
-            .ANTHROPIC_BASE_URL as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+          baseUrl: redactUrlForDisplay(
+            process.env
+              .ANTHROPIC_BASE_URL as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+          ) as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
         }
       : {}),
     ...(process.env.ANTHROPIC_MODEL
@@ -268,7 +277,7 @@ export function logAPIError({
     baseUrl: process.env.ANTHROPIC_BASE_URL,
   })
 
-  const errStr = getErrorMessage(error)
+  const errStr = redactSensitiveInfo(getErrorMessage(error))
   const status = error instanceof APIError ? String(error.status) : undefined
   const errorType = classifyAPIError(error)
 
@@ -355,6 +364,19 @@ export function logAPIError({
     ...getAnthropicEnvMetadata(),
   })
 
+  if (isTelemetryEnabled()) void logOTelEvent('api_error', {
+    'gen_ai.provider.name': getAPIProvider(),
+    'gen_ai.request.model': model,
+    'gen_ai.response.id': requestId ?? undefined,
+    'gen_ai.conversation.id': queryTracking?.chainId ?? getSessionId(),
+    'error.type': errorType,
+    status,
+    duration_ms: durationMs,
+    duration_ms_including_retries: durationMsIncludingRetries,
+    attempt,
+    query_source: querySource,
+  })
+
 
   // Log first error for teleported sessions (reliability tracking)
   const teleportInfo = getTeleportedSessionInfo()
@@ -424,8 +446,7 @@ function logAPISuccess({
 }): void {
   const isNonInteractiveSession = getIsNonInteractiveSession()
   const isPostCompaction = consumePostCompaction()
-  const hasPrintFlag =
-    process.argv.includes('-p') || process.argv.includes('--print')
+  const isPrintMode = hasPrintFlag(process.argv)
 
   const now = Date.now()
   const lastCompletion = getLastApiCompletionTimestamp()
@@ -478,7 +499,7 @@ function logAPISuccess({
     costUSD,
     didFallBackToNonStreaming,
     isNonInteractiveSession,
-    print: hasPrintFlag,
+    print: isPrintMode,
     isTTY: process.stdout.isTTY ?? false,
     querySource:
       querySource as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -547,6 +568,26 @@ function logAPISuccess({
     ...(isPostCompaction ? { isPostCompaction } : {}),
     ...getAnthropicEnvMetadata(),
     timeSinceLastApiCallMs,
+  })
+
+  if (isTelemetryEnabled()) void logOTelEvent('api_request', {
+    'gen_ai.provider.name': getAPIProvider(),
+    'gen_ai.request.model': model,
+    'gen_ai.response.id': requestId ?? undefined,
+    'gen_ai.conversation.id': queryTracking?.chainId ?? getSessionId(),
+    'gen_ai.usage.input_tokens': usage.input_tokens,
+    'gen_ai.usage.output_tokens': usage.output_tokens,
+    'gen_ai.usage.cache_read_input_tokens':
+      usage.cache_read_input_tokens ?? undefined,
+    'gen_ai.usage.cache_creation_input_tokens':
+      usage.cache_creation_input_tokens ?? undefined,
+    duration_ms: durationMs,
+    duration_ms_including_retries: durationMsIncludingRetries,
+    ttft_ms: ttftMs ?? undefined,
+    attempt,
+    stop_reason: stopReason ?? undefined,
+    cost_usd: costUSD,
+    query_source: querySource,
   })
 
   setLastApiCompletionTimestamp(now)

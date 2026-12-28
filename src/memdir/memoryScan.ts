@@ -4,12 +4,12 @@
  * the API-client chain (which closed a cycle through memdir.ts — #25372).
  */
 
-import type { Dirent } from 'fs'
 import { readdir } from 'fs/promises'
 import { join } from 'path'
 import { parseFrontmatter } from '../utils/frontmatterParser.js'
 import type { ReadFileRangeResult } from '../utils/readFileInRange.js'
 import { readFileInRange } from '../utils/readFileInRange.js'
+import { classifyMemoryEntry, type MemoryDirEntry } from './memoryTraversal.js'
 import { type MemoryType, parseMemoryType } from './memoryTypes.js'
 
 export type MemoryHeader = {
@@ -23,13 +23,9 @@ export type MemoryHeader = {
 const MAX_MEMORY_FILES = 200
 const FRONTMATTER_MAX_LINES = 30
 const FRONTMATTER_MAX_BYTES = 64 * 1024
-const MAX_DEPTH = 3
 const HEADER_READ_CONCURRENCY = 8
 
-type MemoryScanDirent = Pick<
-  Dirent,
-  'name' | 'isFile' | 'isDirectory' | 'isSymbolicLink'
->
+type MemoryScanDirent = MemoryDirEntry
 
 type MemoryScanDependencies = {
   readdir: (dir: string) => Promise<MemoryScanDirent[]>
@@ -77,21 +73,26 @@ async function scanMemoryFilesWithDependencies(
 ): Promise<MemoryHeader[]> {
   try {
     signal.throwIfAborted()
+    const controller = new AbortController()
+    const internalSignal = controller.signal
+    signal.addEventListener('abort', () => controller.abort(), { once: true })
+
     const topHeaders: RankedMemoryHeader[] = []
     const fileIterator = walkMarkdownFiles(
       memoryDir,
-      signal,
+      internalSignal,
       deps,
     )[Symbol.asyncIterator]()
     let nextOrder = 0
 
     const workers = Array.from({ length: HEADER_READ_CONCURRENCY }, async () => {
-      while (!signal.aborted) {
+      while (!internalSignal.aborted) {
         let next: IteratorResult<string>
         try {
           next = await fileIterator.next()
         } catch (error) {
-          if (signal.aborted) return
+          if (internalSignal.aborted) return
+          controller.abort()
           throw error
         }
         if (next.done) return
@@ -101,19 +102,19 @@ async function scanMemoryFilesWithDependencies(
           const header = await readMemoryHeader(
             memoryDir,
             next.value,
-            signal,
+            internalSignal,
             deps,
           )
-          if (signal.aborted) return
+          if (internalSignal.aborted) return
           insertNewestHeader(topHeaders, { header, order })
         } catch {
-          if (signal.aborted) return
+          if (internalSignal.aborted) return
         }
       }
     })
 
     await Promise.all(workers)
-    return signal.aborted ? [] : topHeaders.map(entry => entry.header)
+    return internalSignal.aborted ? [] : topHeaders.map(entry => entry.header)
   } catch {
     return []
   }
@@ -146,25 +147,18 @@ async function* walkMarkdownFiles(
         ? join(current.relativePath, entry.name)
         : entry.name
       const absolutePath = join(memoryDir, relativePath)
-      const isMarkdownMemoryFile =
-        entry.name.endsWith('.md') && entry.name !== 'MEMORY.md'
+      const kind = classifyMemoryEntry(entry, current.depth)
 
-      if (entry.isSymbolicLink()) {
-        if (isMarkdownMemoryFile) {
-          yield relativePath
-        }
+      if (kind === 'directory') {
+        pendingDirs.push({
+          absolutePath,
+          relativePath,
+          depth: current.depth + 1,
+        })
         continue
       }
 
-      if (entry.isDirectory()) {
-        const nextDepth = current.depth + 1
-        if (nextDepth < MAX_DEPTH) {
-          pendingDirs.push({ absolutePath, relativePath, depth: nextDepth })
-        }
-        continue
-      }
-
-      if (entry.isFile() && isMarkdownMemoryFile) {
+      if (kind === 'memory-file') {
         yield relativePath
       }
     }

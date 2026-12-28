@@ -1,9 +1,24 @@
 import type { ToolUseBlock } from '@anthropic-ai/sdk/resources/index.mjs'
 
 import type { AttachmentMessage, UserMessage } from '../types/message.js'
+import { FILE_EDIT_TOOL_NAME } from '../tools/FileEditTool/constants.js'
+import { getMissingToolResultAbortMessage } from '../utils/abortReasons.js'
 
 const DEFAULT_TOOL_FAILURE_LOOP_THRESHOLD = 3
 const MAX_FALLBACK_CATEGORY_LENGTH = 120
+// Parent-query aborts are synthetic cleanup results, not tool failures.
+// Deliberately exclude tool-timeout: that is the tool's own failure mode.
+const SYNTHETIC_ABORT_TOOL_RESULT_PREFIXES = [
+  getMissingToolResultAbortMessage('interrupt'),
+  getMissingToolResultAbortMessage('query-timeout'),
+  getMissingToolResultAbortMessage('hard-max-query-timeout'),
+  getMissingToolResultAbortMessage('background'),
+  getMissingToolResultAbortMessage('side-task-cancelled'),
+  getMissingToolResultAbortMessage('agent-summary-superseded'),
+  getMissingToolResultAbortMessage('memory-extraction-superseded'),
+  getMissingToolResultAbortMessage('parent-ended'),
+  getMissingToolResultAbortMessage('unknown-abort'),
+].map(message => message.toLowerCase())
 
 export type ToolFailureLoopGuardState = {
   persistentSignatureCounts: Map<string, number>
@@ -12,8 +27,19 @@ export type ToolFailureLoopGuardState = {
   pathCounts: Map<string, number>
 }
 
+type ToolFailureLoopGuardAdvisory = {
+  message: string
+  threshold: number
+  toolName: string
+  errorCategory: string
+}
+
 export type ToolFailureLoopGuardDecision =
-  | { tripped: false }
+  | { tripped: false; advisories?: undefined }
+  | {
+      tripped: false
+      advisories: ToolFailureLoopGuardAdvisory[]
+    }
   | {
       tripped: true
       message: string
@@ -34,7 +60,7 @@ export function createToolFailureLoopGuardState(): ToolFailureLoopGuardState {
 }
 
 export function getToolFailureLoopThreshold(
-  value = process.env.CLAUDE_CODE_TOOL_FAILURE_LOOP_THRESHOLD,
+  value = process.env.OPENCLAUDE_TOOL_FAILURE_LOOP_THRESHOLD,
 ): number {
   if (value === undefined) {
     return DEFAULT_TOOL_FAILURE_LOOP_THRESHOLD
@@ -88,16 +114,20 @@ export function updateToolFailureLoopGuard(params: {
       continue
     }
 
-    if (isIgnoredSyntheticToolResult(content)) {
+    if (
+      block.isAgentStepLimitToolResult ||
+      isIgnoredSyntheticToolResult(content)
+    ) {
       continue
     }
 
     const toolName = toolUse?.name ?? 'unknown'
-    const errorCategory = normalizeErrorCategory(content)
+    const errorCategory = normalizeErrorCategory(content, toolName)
     failures.push({
       toolName,
       errorCategory,
       path: extractNormalizedPath(toolUse?.input),
+      missingFile: isMissingFileError(content, toolName),
     })
   }
 
@@ -105,10 +135,23 @@ export function updateToolFailureLoopGuard(params: {
     resetPersistentToolSignatures(params.state, toolName)
   }
 
+  // Parallel failures in one model turn must only count once per key so the
+  // model can observe the batch and adapt. Cross-turn accumulation still trips.
+  const seenPersistentSignatures = new Set<string>()
+  const seenPaths = new Set<string>()
+  const seenSignatures = new Set<string>()
+  const seenCategories = new Set<string>()
+
+  const advisories: ToolFailureLoopGuardAdvisory[] = []
   for (const failure of failures) {
-    const persistentSignatureCount = incrementCounter(
+    const persistentSignature = `${failure.toolName}\0${failure.errorCategory}`
+    const isNewPersistentSignature = !seenPersistentSignatures.has(
+      persistentSignature,
+    )
+    const persistentSignatureCount = incrementCounterOnce(
       params.state.persistentSignatureCounts,
-      `${failure.toolName}\0${failure.errorCategory}`,
+      persistentSignature,
+      seenPersistentSignatures,
     )
 
     if (persistentSignatureCount >= threshold) {
@@ -123,8 +166,26 @@ export function updateToolFailureLoopGuard(params: {
           threshold,
           toolName: failure.toolName,
           errorCategory: failure.errorCategory,
+          missingFile: failure.missingFile,
         }),
       }
+    }
+
+    if (
+      isNewPersistentSignature &&
+      threshold > 1 &&
+      persistentSignatureCount === threshold - 1
+    ) {
+      advisories.push({
+        threshold,
+        toolName: failure.toolName,
+        errorCategory: failure.errorCategory,
+        message: createAdvisoryMessage({
+          threshold,
+          toolName: failure.toolName,
+          errorCategory: failure.errorCategory,
+        }),
+      })
     }
   }
 
@@ -133,7 +194,11 @@ export function updateToolFailureLoopGuard(params: {
       continue
     }
 
-    const pathCount = incrementCounter(params.state.pathCounts, failure.path)
+    const pathCount = incrementCounterOnce(
+      params.state.pathCounts,
+      failure.path,
+      seenPaths,
+    )
     if (pathCount >= threshold) {
       return {
         tripped: true,
@@ -144,6 +209,9 @@ export function updateToolFailureLoopGuard(params: {
           kind: 'path',
           threshold,
           path: failure.path,
+          toolName: failure.toolName,
+          errorCategory: failure.errorCategory,
+          missingFile: failure.missingFile,
         }),
       }
     }
@@ -151,17 +219,22 @@ export function updateToolFailureLoopGuard(params: {
 
   if (hasSuccess) {
     resetToolFailureLoopGuard(params.state, successfulMutationPaths)
-    return { tripped: false }
+    return advisories.length > 0
+      ? { tripped: false, advisories }
+      : { tripped: false }
   }
 
   for (const failure of failures) {
-    const signatureCount = incrementCounter(
+    const signature = `${failure.toolName}\0${failure.errorCategory}`
+    const signatureCount = incrementCounterOnce(
       params.state.signatureCounts,
-      `${failure.toolName}\0${failure.errorCategory}`,
+      signature,
+      seenSignatures,
     )
-    const categoryCount = incrementCounter(
+    const categoryCount = incrementCounterOnce(
       params.state.categoryCounts,
       failure.errorCategory,
+      seenCategories,
     )
     if (signatureCount >= threshold) {
       return {
@@ -175,6 +248,7 @@ export function updateToolFailureLoopGuard(params: {
           threshold,
           toolName: failure.toolName,
           errorCategory: failure.errorCategory,
+          missingFile: failure.missingFile,
         }),
       }
     }
@@ -194,7 +268,9 @@ export function updateToolFailureLoopGuard(params: {
     }
   }
 
-  return { tripped: false }
+  return advisories.length > 0
+    ? { tripped: false, advisories }
+    : { tripped: false }
 }
 
 type ToolResultBlockLike = {
@@ -202,12 +278,18 @@ type ToolResultBlockLike = {
   tool_use_id?: unknown
   content?: unknown
   is_error?: unknown
+  isAgentStepLimitToolResult?: boolean
 }
 
 type FailureInfo = {
   toolName: string
   errorCategory: string
   path: string | undefined
+  // True when the error text establishes the target file is missing (ENOENT).
+  // A plain "not found" message does not qualify: Edit rejects with
+  // "String to replace not found" on an existing file, and advising Glob
+  // there would point the model at the wrong problem.
+  missingFile: boolean
 }
 
 function normalizeThreshold(threshold: number | undefined): number {
@@ -264,7 +346,10 @@ function getToolResultBlocks(
 
     for (const block of message.message.content) {
       if (isToolResultBlock(block)) {
-        blocks.push(block)
+        blocks.push({
+          ...block,
+          isAgentStepLimitToolResult: message.isAgentStepLimitToolResult,
+        })
       }
     }
   }
@@ -290,9 +375,12 @@ function toolResultContentToString(content: unknown): string {
   }
 
   if (typeof content === 'object' && content !== null) {
-    const text = (content as { text?: unknown }).text
-    if (typeof text === 'string') {
-      return text
+    const block = content as { text?: unknown; content?: unknown }
+    if (block.text !== undefined) {
+      return toolResultContentToString(block.text)
+    }
+    if (block.content !== undefined) {
+      return toolResultContentToString(block.content)
     }
   }
 
@@ -318,13 +406,53 @@ function isIgnoredSyntheticToolResult(content: string): boolean {
     withoutErrorPrefix.startsWith(
       "the user doesn't want to take this action right now",
     ) ||
+    SYNTHETIC_ABORT_TOOL_RESULT_PREFIXES.some(prefix =>
+      withoutErrorPrefix.startsWith(prefix),
+    ) ||
     withoutErrorPrefix === 'streaming fallback - tool execution discarded' ||
     withoutErrorPrefix.startsWith('cancelled: parallel tool call')
   )
 }
 
-function normalizeErrorCategory(content: string): string {
-  const normalized = normalizeToolResultText(content)
+function isMissingFileError(content: string, toolName: string): boolean {
+  const normalized = withoutFileEditEchoedString(
+    normalizeToolResultText(content),
+    toolName,
+  )
+  return /\bENOENT\b/i.test(normalized) || /no such file/i.test(normalized) || /file does not exist/i.test(normalized)
+}
+
+// FileEditTool errors echo the model's old_string in the message:
+// - "String to replace not found in file.\nString: ..."
+// - "Found N matches of the string to replace, but replace_all is false....\nString: ..."
+// If old_string contains "no such file", "ENOENT", or "File does not
+// exist", the echoed content would trigger a false missing-file
+// diagnosis. Strip the echoed portion before checking — but only for
+// FileEditTool ('Edit') results. Bash output that contains "String:"
+// before a command-not-found error must keep its missing-file
+// classification, and a Bash result that echoes Edit-format text must
+// not have a later permission error stripped.
+function withoutFileEditEchoedString(normalized: string, toolName: string): string {
+  if (toolName !== FILE_EDIT_TOOL_NAME) {
+    return normalized
+  }
+  const isFileEditError =
+    /String to replace not found|matches of the string to replace/i.test(normalized)
+  return isFileEditError ? normalized.replace(/String: .*$/is, '') : normalized
+}
+
+function normalizeErrorCategory(content: string, toolName: string): string {
+  // Strip echoed FileEditTool old_string before any category check so
+  // echoed "File does not exist" / "no such file" / "ENOENT" text in
+  // old_string does not trigger a false NotFound category. Only strip
+  // for FileEditTool ('Edit') results — Bash output containing "String:"
+  // before a command-not-found error must retain its NotFound
+  // classification, and a Bash result echoing Edit-format text must not
+  // have a later permission error stripped.
+  const normalized = withoutFileEditEchoedString(
+    normalizeToolResultText(content),
+    toolName,
+  )
 
   if (/\bInputValidationError\b/i.test(normalized)) {
     return 'InputValidationError'
@@ -341,7 +469,7 @@ function normalizeErrorCategory(content: string): string {
   if (/permission denied/i.test(normalized)) {
     return 'PermissionError'
   }
-  if (/\bENOENT\b/i.test(normalized) || /not found/i.test(normalized)) {
+  if (/\bENOENT\b/i.test(normalized) || /not found/i.test(normalized) || /file does not exist/i.test(normalized)) {
     return 'NotFound'
   }
   if (/Error writing file/i.test(normalized)) {
@@ -397,29 +525,172 @@ function incrementCounter(counts: Map<string, number>, key: string): number {
   return next
 }
 
+function incrementCounterOnce(
+  counts: Map<string, number>,
+  key: string,
+  seenThisTurn: Set<string>,
+): number {
+  if (seenThisTurn.has(key)) {
+    return counts.get(key) ?? 0
+  }
+  seenThisTurn.add(key)
+  return incrementCounter(counts, key)
+}
+
 function createTripMessage(
   detail:
-    | { kind: 'path'; threshold: number; path: string }
+    | {
+        kind: 'path'
+        threshold: number
+        path: string
+        toolName: string
+        errorCategory: string
+        missingFile: boolean
+      }
     | {
         kind: 'signature'
         threshold: number
         toolName: string
         errorCategory: string
+        missingFile: boolean
       }
     | { kind: 'category'; threshold: number; errorCategory: string },
 ): string {
   let reason: string
   if (detail.kind === 'path') {
-    reason = `The path \`${detail.path}\` failed ${detail.threshold} times.`
+    reason = `The path \`${getTripPath(detail.path)}\` failed ${detail.threshold} times.`
   } else if (detail.kind === 'signature') {
-    reason = `\`${detail.toolName}\` failed ${detail.threshold} times with \`${detail.errorCategory}\`.`
+    reason = `\`${getAdvisoryToolName(detail.toolName)}\` failed ${detail.threshold} times with \`${getAdvisoryErrorCategory(detail.errorCategory)}\`.`
   } else {
-    reason = `Tool calls failed ${detail.threshold} times with \`${detail.errorCategory}\`.`
+    reason = `Tool calls failed ${detail.threshold} times with \`${getAdvisoryErrorCategory(detail.errorCategory)}\`.`
   }
 
   return [
     'Stopped: repeated tool failures detected.',
     '',
-    `${reason} Please inspect permissions, path, or tool schema before retrying.`,
+    reason,
+    '',
+    diagnosticForTrip(detail),
+    'Inspect the inputs above before retrying; do not repeat the same call unchanged.',
   ].join('\n')
+}
+
+function diagnosticForTrip(
+  detail:
+    | {
+        kind: 'path'
+        threshold: number
+        path: string
+        toolName: string
+        errorCategory: string
+        missingFile: boolean
+      }
+    | {
+        kind: 'signature'
+        threshold: number
+        toolName: string
+        errorCategory: string
+        missingFile: boolean
+      }
+    | { kind: 'category'; threshold: number; errorCategory: string },
+): string {
+  const category = detail.errorCategory
+  switch (category) {
+    case 'InputValidationError':
+      return [
+        'Diagnosis: invalid tool parameters.',
+        'The tool call schema was rejected. Re-issue with the exact required fields and types; do not re-send the same arguments.',
+      ].join('\n')
+    case 'NoSuchTool':
+      return [
+        'Diagnosis: tool does not exist.',
+        'The named tool is not registered. Verify the tool name against the available tool list, or use a registered alternative.',
+      ].join('\n')
+    case 'PermissionError':
+      return [
+        'Diagnosis: permission denied.',
+        'The path or action is not permitted. Check the deny rules and permission mode before retrying.',
+      ].join('\n')
+    case 'NotFound': {
+      if (detail.kind === 'path' && detail.missingFile) {
+        return [
+          'Diagnosis: not found.',
+          `Verify the path exists: \`${getTripPath(detail.path)}\`. Use Glob to locate the file before reading or editing.`,
+        ].join('\n')
+      }
+      // An Edit failure whose old_string is missing leaves the file
+      // present: the search text was not found, not the file. Advise
+      // re-reading the file rather than pointing at the path. This
+      // applies to both path and signature trips (an Edit-only loop
+      // trips via the persistent-signature counter). A missing file
+      // must not take this branch: repeated Edit calls against a
+      // nonexistent file also trip via the signature counter.
+      if (
+        detail.kind !== 'category' &&
+        detail.toolName === FILE_EDIT_TOOL_NAME &&
+        !detail.missingFile
+      ) {
+        const pathClause =
+          detail.kind === 'path'
+            ? ` in \`${getTripPath(detail.path)}\``
+            : ''
+        return [
+          'Diagnosis: not found.',
+          `The file exists, but the search text was not found${pathClause}. Re-read the file to obtain the current content before editing.`,
+        ].join('\n')
+      }
+      return [
+        'Diagnosis: not found.',
+        'The target resource does not exist. Verify the path or identifier before retrying.',
+      ].join('\n')
+    }
+    case 'FileWriteError':
+      return [
+        'Diagnosis: file write failed.',
+        'The write could not be completed. Verify the target path and permissions, then retry.',
+      ].join('\n')
+    default:
+      return [
+        'Diagnosis: repeated failure.',
+        'Review the exact error text above before retrying.',
+      ].join('\n')
+  }
+}
+
+function createAdvisoryMessage({
+  threshold,
+  toolName,
+  errorCategory,
+}: {
+  threshold: number
+  toolName: string
+  errorCategory: string
+}): string {
+  return [
+    'Warning: repeated tool failures are close to stopping this query.',
+    '',
+    `\`${getAdvisoryToolName(toolName)}\` failed ${threshold - 1}/${threshold} times with \`${getAdvisoryErrorCategory(errorCategory)}\`. ` +
+      'One more matching failure will stop the query. Try a different tool, or verify the path, permissions, and tool inputs before retrying.',
+  ].join('\n')
+}
+
+function getAdvisoryToolName(toolName: string): string {
+  return /^[A-Za-z0-9_.:-]+$/.test(toolName) ? toolName : 'unknown tool'
+}
+
+function getAdvisoryErrorCategory(errorCategory: string): string {
+  return [
+    'InputValidationError',
+    'NoSuchTool',
+    'PermissionError',
+    'NotFound',
+    'FileWriteError',
+  ].includes(errorCategory)
+    ? errorCategory
+    : 'unknown error'
+}
+
+function getTripPath(path: string): string {
+  const sanitized = path.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}`]/gu, '')
+  return sanitized === '' ? 'unknown path' : sanitized
 }

@@ -1,7 +1,12 @@
+import { getGeminiVertexProjectId, geminiVertexAdcWillResolveProject } from './geminiAuth.js'
+import { isEnvTruthy } from './envUtils.js'
 import { randomBytes } from 'crypto'
 import {
   getAdditionalModelOptionsCacheScope,
+  isLocalProviderUrl,
+  isCodexAlias,
   isCodexBaseUrl,
+  isCodexEligibleGpt5Model,
   parseOpenAICompatibleApiFormat,
 } from '../services/api/providerConfig.js'
 import {
@@ -10,12 +15,16 @@ import {
   type ProviderProfile,
 } from './config.js'
 import type { ModelOption } from './model/modelOptions.js'
+import { isCurrentMiniMaxModelOption } from './model/minimaxCatalog.js'
 import { getPrimaryModel, parseModelList } from './providerModels.js'
+import { PROVIDER_SELECTION_FLAGS } from './providerSelectionFlags.js'
 import {
+  buildChatGPTPlanProfileEnv,
   buildCompatibilityProcessEnv,
   createProfileFile,
   saveProfileFile,
   buildBedrockProfileEnv,
+  buildConcentrateProfileEnv,
   buildGeminiProfileEnv,
   buildGithubProfileEnv,
   buildMiniMaxProfileEnv,
@@ -26,12 +35,23 @@ import {
   buildXaiOAuthProfileEnv,
   buildXiaomiMimoProfileEnv,
   buildAtlasCloudProfileEnv,
+  buildGmiCloudProfileEnv,
+  buildApismartProfileEnv,
   buildVertexProfileEnv,
   clearManagedProfileEnv,
+  isManagedOrcarouterCredential,
+  isManagedRuncrateCredential,
+  orcarouterCredentialFingerprint,
+  PROFILE_ORCAROUTER_KEY_SHA256,
+  PROFILE_RUNCRATE_KEY_SHA256,
+  PROFILE_OPENAI_AUTH_MANAGED,
+  runcrateCredentialFingerprint,
+  deleteProfileFile,
   type ProfileFileLocation,
   type ProfileEnv,
   type ProviderProfile as ProviderProfileStartup,
 } from './providerProfile.js'
+import { isCanonicalAimlapiInferenceBaseUrl } from '../integrations/aimlapi/config.js'
 import { refreshStartupDiscoveryForRoute } from '../integrations/discoveryService.js'
 import {
   getCatalogEntriesForRoute,
@@ -46,17 +66,33 @@ import {
   type ProviderPreset,
 } from '../integrations/index.js'
 import {
+  getRouteDefaultBaseUrl,
+  isCloudflareBaseUrl,
+  isClinePassBaseUrl,
+  isCanonicalApiRouteInferenceBaseUrl,
+  isCanonicalApismartInferenceBaseUrl,
+  isCanonicalConcentrateInferenceBaseUrl,
+  isCanonicalLlmtrInferenceBaseUrl,
+  isCanonicalMergeGatewayInferenceBaseUrl,
+  isCanonicalCommandcodeInferenceBaseUrl,
   isFireworksBaseUrl,
+  isGmiCloudBaseUrl,
+  isLongcatBaseUrl,
+  isMiniMaxBaseUrl,
   isNearaiBaseUrl,
+  isVeniceBaseUrl,
   isXaiBaseUrl,
   isXiaomiMimoBaseUrl,
   resolveEnvOnlyProviderRouteId,
+  resolveRouteCredentialValue,
 } from '../integrations/routeMetadata.js'
+import { getCommandcodeChatCompletionsModelError } from '../integrations/gateways/commandcode.js'
 import { logForDebugging } from './debug.js'
 import {
   sanitizeProfileCustomHeaders,
   serializeProfileCustomHeaders,
 } from './providerCustomHeaders.js'
+import { sanitizeApiKey } from './providerSecrets.js'
 import { getSettings_DEPRECATED } from './settings/settings.js'
 
 export type { ProviderPreset } from '../integrations/index.js'
@@ -68,11 +104,18 @@ export type ProviderProfileInput = {
   model: string
   apiKey?: string
   apiFormat?: ProviderProfile['apiFormat']
+  azureStyle?: ProviderProfile['azureStyle']
   authHeader?: ProviderProfile['authHeader']
   authScheme?: ProviderProfile['authScheme']
   authHeaderValue?: ProviderProfile['authHeaderValue']
   customHeaders?: ProviderProfile['customHeaders']
   maxContextLength?: ProviderProfile['maxContextLength']
+  compactModel?: ProviderProfile['compactModel']
+}
+
+export type ProviderProfileWriteOptions = {
+  /** Marks credentials adopted from process env rather than entered by a user. */
+  credentialSource?: 'environment'
 }
 
 export type ProviderPresetDefaults = Omit<ProviderProfileInput, 'provider'> & {
@@ -80,8 +123,36 @@ export type ProviderPresetDefaults = Omit<ProviderProfileInput, 'provider'> & {
   requiresApiKey: boolean
 }
 
-const PROFILE_ENV_APPLIED_FLAG = 'CLAUDE_CODE_PROVIDER_PROFILE_ENV_APPLIED'
-const PROFILE_ENV_APPLIED_ID = 'CLAUDE_CODE_PROVIDER_PROFILE_ENV_APPLIED_ID'
+const PROFILE_ENV_APPLIED_FLAG = 'OPENCLAUDE_PROVIDER_PROFILE_ENV_APPLIED'
+const PROFILE_ENV_APPLIED_ID = 'OPENCLAUDE_PROVIDER_PROFILE_ENV_APPLIED_ID'
+
+function rememberManagedOrcarouterCredential(
+  profile: ProviderProfile,
+  processEnv: NodeJS.ProcessEnv = process.env,
+): void {
+  const value = sanitizeApiKey(profile.apiKey)?.trim()
+  if (value && resolveRouteIdFromBaseUrl(profile.baseUrl) === 'orcarouter' &&
+    processEnv[PROFILE_ENV_APPLIED_FLAG] === '1' &&
+    trimOrUndefined(processEnv[PROFILE_ENV_APPLIED_ID]) === profile.id &&
+    sanitizeApiKey(processEnv.ORCAROUTER_API_KEY)?.trim() === value) {
+    // Inherit provenance with the applied markers: saved config can change
+    // before a child starts, so it cannot reconstruct ownership from config.
+    processEnv[PROFILE_ORCAROUTER_KEY_SHA256] = orcarouterCredentialFingerprint(value)
+  }
+}
+
+function rememberManagedRuncrateCredential(
+  profile: ProviderProfile,
+  processEnv: NodeJS.ProcessEnv = process.env,
+): void {
+  const value = sanitizeApiKey(profile.apiKey)?.trim()
+  if (value && resolveRouteIdFromBaseUrl(profile.baseUrl) === 'runcrate' &&
+    processEnv[PROFILE_ENV_APPLIED_FLAG] === '1' &&
+    trimOrUndefined(processEnv[PROFILE_ENV_APPLIED_ID]) === profile.id &&
+    sanitizeApiKey(processEnv.RUNCRATE_API_KEY)?.trim() === value) {
+    processEnv[PROFILE_RUNCRATE_KEY_SHA256] = runcrateCredentialFingerprint(value)
+  }
+}
 
 type ProfileCompatibilityMode =
   | 'anthropic'
@@ -134,6 +205,82 @@ function resolveProfileCompatibility(provider: string): {
   }
 
   return { route, compatibilityMode: 'openai' }
+}
+
+function isClinePassProfile(profile: ProviderProfile): boolean {
+  const { route } = resolveProfileCompatibility(profile.provider)
+  return route.routeId === 'clinepass' || isClinePassBaseUrl(profile.baseUrl)
+}
+
+function isApismartProfile(profile: ProviderProfile): boolean {
+  const baseUrl = profile.baseUrl?.trim()
+  // Missing base URL resolves to the ApiSmart default, which is canonical.
+  // Only the documented `/v1` inference URL may carry the dedicated key —
+  // host-only or path-suffixed ApiSmart URLs are treated as retargeted.
+  return !baseUrl || isCanonicalApismartInferenceBaseUrl(baseUrl)
+}
+
+function isCanonicalDedicatedRouteProfile(
+  profile: ProviderProfile,
+  routeId: string,
+  isCanonicalInferenceBaseUrl: (baseUrl: string) => boolean,
+): boolean {
+  const { route } = resolveProfileCompatibility(profile.provider)
+  if (route.routeId !== routeId) return false
+  const baseUrl = profile.baseUrl?.trim()
+  return !baseUrl || isCanonicalInferenceBaseUrl(baseUrl)
+}
+
+function isConcentrateProfile(profile: ProviderProfile): boolean {
+  // Missing base URL resolves to the Concentrate default, which is canonical.
+  // Only the documented `/v1` inference URL may carry the dedicated key —
+  // host-only or path-suffixed Concentrate URLs are treated as retargeted.
+  return isCanonicalDedicatedRouteProfile(
+    profile,
+    'concentrate',
+    isCanonicalConcentrateInferenceBaseUrl,
+  )
+}
+
+function isApiRouteProfile(profile: ProviderProfile): boolean {
+  return isCanonicalDedicatedRouteProfile(
+    profile,
+    'api-route',
+    isCanonicalApiRouteInferenceBaseUrl,
+  )
+}
+
+function isLlmtrProfile(profile: ProviderProfile): boolean {
+  return isCanonicalDedicatedRouteProfile(
+    profile,
+    'llmtr',
+    isCanonicalLlmtrInferenceBaseUrl,
+  )
+}
+
+function isMergeGatewayProfile(profile: ProviderProfile): boolean {
+  const { route, compatibilityMode } = resolveProfileCompatibility(profile.provider)
+  if (compatibilityMode !== 'openai') return false
+  const baseUrl = profile.baseUrl?.trim()
+  if (route.routeId === 'merge-gateway') {
+    return !baseUrl || isCanonicalMergeGatewayInferenceBaseUrl(baseUrl)
+  }
+  return Boolean(baseUrl && isCanonicalMergeGatewayInferenceBaseUrl(baseUrl))
+}
+
+function isCommandcodeProfile(profile: ProviderProfile): boolean {
+  const { route, compatibilityMode } = resolveProfileCompatibility(
+    profile.provider,
+  )
+  if (compatibilityMode !== 'openai') return false
+  const baseUrl = profile.baseUrl?.trim()
+  if (route.routeId === 'commandcode') {
+    return !baseUrl || isCanonicalCommandcodeInferenceBaseUrl(baseUrl)
+  }
+  // Legacy generic OpenAI profiles are runtime-classified by their endpoint.
+  // Treat only the exact canonical inference URL as Command Code ownership;
+  // generic or retargeted URLs must never receive the dedicated credential.
+  return Boolean(baseUrl && isCanonicalCommandcodeInferenceBaseUrl(baseUrl))
 }
 
 function deriveGithubEnterpriseUrl(baseUrl: string | undefined): string | undefined {
@@ -200,18 +347,64 @@ function normalizeBaseUrl(value: string): string {
   return trimValue(value).replace(/\/+$/, '')
 }
 
-function resolveProfileCapabilityRouteId(
+export function resolveProfileCapabilityRouteId(
   provider: string,
   baseUrl?: string,
 ): string {
-  return (
-    resolveRouteIdFromBaseUrl(baseUrl) ??
-    resolveProfileRoute(provider).routeId
-  )
+  const providerRouteId = resolveProfileRoute(provider).routeId
+  if (providerRouteId === 'custom-anthropic') {
+    return providerRouteId
+  }
+
+  const routeIdFromBaseUrl = resolveRouteIdFromBaseUrl(baseUrl)
+  if (routeIdFromBaseUrl) {
+    return routeIdFromBaseUrl
+  }
+
+  if (providerRouteId === 'zai' && baseUrl) {
+    return 'custom'
+  }
+
+  // Dedicated-route profiles retargeted away from their documented endpoints
+  // run generically at runtime. Mirror that boundary here so capability-driven
+  // surfaces are not stripped based on stale route ids.
+  if (
+    (providerRouteId === 'cloudflare' ||
+      providerRouteId === 'longcat' ||
+      providerRouteId === 'concentrate' ||
+      providerRouteId === 'api-route' ||
+      providerRouteId === 'llmtr' ||
+      providerRouteId === 'merge-gateway' ||
+      providerRouteId === 'commandcode') &&
+    baseUrl &&
+    !(providerRouteId === 'cloudflare'
+      ? isCloudflareBaseUrl(baseUrl)
+      : providerRouteId === 'longcat'
+        ? isLongcatBaseUrl(baseUrl)
+        : providerRouteId === 'concentrate'
+          ? isCanonicalConcentrateInferenceBaseUrl(baseUrl)
+          : providerRouteId === 'api-route'
+            ? isCanonicalApiRouteInferenceBaseUrl(baseUrl)
+          : providerRouteId === 'commandcode'
+            ? isCanonicalCommandcodeInferenceBaseUrl(baseUrl)
+            : providerRouteId === 'merge-gateway'
+              ? isCanonicalMergeGatewayInferenceBaseUrl(baseUrl)
+              : isCanonicalLlmtrInferenceBaseUrl(baseUrl))
+  ) {
+    return 'custom'
+  }
+
+  return providerRouteId
 }
 
 function normalizeProfileModelLookupKey(model: string | undefined): string {
-  return model?.trim().split('?', 1)[0]?.trim().toLowerCase() ?? ''
+  // Strip a trailing [1m] tag along with any ?query suffix: the tag is a
+  // client-side context opt-in, not part of the model's identity, so a saved
+  // `codexplan[1m]` must still match a profile/catalog entry of `codexplan`.
+  return (
+    model?.trim().split('?', 1)[0]?.trim().toLowerCase().replace(/\[1m]$/, '') ??
+    ''
+  )
 }
 
 function profileSupportsModel(profile: ProviderProfile, model: string): boolean {
@@ -226,6 +419,26 @@ function profileSupportsModel(profile: ProviderProfile, model: string): boolean 
     )
   ) {
     return true
+  }
+
+  // Codex-backend profiles (ChatGPT OAuth) are created with a single
+  // `codexplan` entry, but the backend accepts every Codex alias model and
+  // the wider gpt-5.x family (free-text /model picks like `gpt-5.1-codex`
+  // pass live validation before being persisted). Without this, a saved
+  // pick like `gpt-5.6-terra` is rejected here at the next startup, so the
+  // profile's default silently wins and the choice appears to not stick.
+  // Deliberately NOT a blanket allow: a stale non-GPT model saved under a
+  // different provider (e.g. `kimi-k2.6`) — or an API-only gpt-5-mini/-nano
+  // tier the Codex backend does not serve — must still fall back to the
+  // profile default rather than 400 against the Codex backend. The gate is
+  // authoritative for Codex profiles: falling through to the catalog check
+  // would consult the `openai` route catalog (the profile's provider is
+  // 'openai'), which describes api.openai.com's model set, not the ChatGPT
+  // Codex backend's.
+  if (isCodexBaseUrl(profile.baseUrl)) {
+    return (
+      isCodexAlias(normalizedModel) || isCodexEligibleGpt5Model(normalizedModel)
+    )
   }
 
   const routeId = resolveProfileCapabilityRouteId(profile.provider, profile.baseUrl)
@@ -262,9 +475,12 @@ function sanitizeProfile(profile: ProviderProfile): ProviderProfile | null {
   const id = trimValue(profile.id)
   const name = trimValue(profile.name)
   const provider = trimValue(profile.provider)
+  // Native Vertex is env/CLI-only until its profile setup is implemented.
+  if (provider === 'gemini-vertex') return null
   const baseUrl = normalizeBaseUrl(profile.baseUrl)
   const model = trimValue(profile.model)
   const apiFormat = parseOpenAICompatibleApiFormat(profile.apiFormat)
+  const azureStyle = profile.azureStyle === true
   const authHeader = sanitizeAuthHeader(profile.authHeader)
   const authScheme = sanitizeAuthScheme(profile.authScheme)
   const authHeaderValue = trimOrUndefined(profile.authHeaderValue)
@@ -274,9 +490,21 @@ function sanitizeProfile(profile: ProviderProfile): ProviderProfile | null {
   const customHeaders = routeSupportsCustomHeaders(capabilityRouteId)
     ? sanitizeProfileCustomHeaders(profile.customHeaders)
     : undefined
+  const compactModel = trimOrUndefined(profile.compactModel)
 
   if (!id || !name || !baseUrl || !model || !provider) {
     return null
+  }
+
+  if (provider === 'chatgpt-plan') {
+    return {
+      id,
+      name,
+      provider,
+      model,
+      baseUrl: getRouteDefaultBaseUrl(provider)!,
+      ...(compactModel !== undefined ? { compactModel } : {}),
+    }
   }
 
   const maxContextLength =
@@ -293,10 +521,14 @@ function sanitizeProfile(profile: ProviderProfile): ProviderProfile | null {
     provider,
     baseUrl,
     model,
-    apiKey: trimOrUndefined(profile.apiKey),
+    // Drop template/dotenv sentinels so placeholders never persist as keys.
+    apiKey: sanitizeApiKey(trimOrUndefined(profile.apiKey)),
   }
   if (supportsApiFormat && apiFormat) {
     sanitized.apiFormat = apiFormat
+  }
+  if (azureStyle) {
+    sanitized.azureStyle = true
   }
   if (supportsAuthHeaders && authHeader) {
     sanitized.authHeader = authHeader
@@ -310,6 +542,9 @@ function sanitizeProfile(profile: ProviderProfile): ProviderProfile | null {
   }
   if (maxContextLength !== undefined) {
     sanitized.maxContextLength = maxContextLength
+  }
+  if (compactModel !== undefined) {
+    sanitized.compactModel = compactModel
   }
   return sanitized
 }
@@ -334,11 +569,46 @@ function nextProfileId(): string {
   return `provider_${randomBytes(6).toString('hex')}`
 }
 
+function applyCommandcodeProfileWriteContract(
+  profile: ProviderProfile,
+  options?: ProviderProfileWriteOptions,
+): ProviderProfile | null {
+  if (!isCommandcodeProfile(profile)) {
+    return profile
+  }
+
+  // Command Code is Chat Completions only. Reject the write so Console OAuth
+  // env adoption, /provider, and any future caller share one gate instead of
+  // persisting Claude/alias models that later startup and /model paths inherit.
+  if (getCommandcodeChatCompletionsModelError(profile.model)) {
+    return null
+  }
+
+  // Dedicated env keys are the Command Code credential. Generic OPENAI_API_KEY
+  // is never route auth, so environment-sourced writes must persist the
+  // dedicated secret or fail without mutating a profile. Explicit setup keeps
+  // accepting the credential the user entered.
+  const dedicatedKey = sanitizeApiKey(
+    resolveRouteCredentialValue({
+      routeId: 'commandcode',
+      baseUrl: profile.baseUrl,
+    }),
+  )
+  if (options?.credentialSource === 'environment') {
+    return dedicatedKey ? { ...profile, apiKey: dedicatedKey } : null
+  }
+  if (dedicatedKey && !profile.apiKey) {
+    return { ...profile, apiKey: dedicatedKey }
+  }
+  return profile
+}
+
 function toProfile(
   input: ProviderProfileInput,
   id: string = nextProfileId(),
+  options?: ProviderProfileWriteOptions,
 ): ProviderProfile | null {
-  return sanitizeProfile({
+  const profile = sanitizeProfile({
     id,
     provider: input.provider ?? 'openai',
     name: input.name,
@@ -346,12 +616,15 @@ function toProfile(
     model: input.model,
     apiKey: input.apiKey,
     apiFormat: input.apiFormat,
+    azureStyle: input.azureStyle,
     authHeader: input.authHeader,
     authScheme: input.authScheme,
     authHeaderValue: input.authHeaderValue,
     customHeaders: input.customHeaders,
     maxContextLength: input.maxContextLength,
+    compactModel: input.compactModel,
   })
+  return profile ? applyCommandcodeProfileWriteContract(profile, options) : null
 }
 
 function getSupportedProfileCustomHeadersEnv(
@@ -375,6 +648,16 @@ function applySupportedProfileCustomHeaders(
 ): ProfileEnv {
   const customHeaders = getSupportedProfileCustomHeadersEnv(profile)
   return customHeaders ? { ...env, ANTHROPIC_CUSTOM_HEADERS: customHeaders } : env
+}
+
+function buildAnthropicCredentialEnv(
+  provider: ProviderProfile['provider'],
+  apiKey: string | undefined,
+): ProfileEnv {
+  if (!apiKey) return {}
+  return provider === 'custom-anthropic'
+    ? { ANTHROPIC_AUTH_TOKEN: apiKey }
+    : { ANTHROPIC_API_KEY: apiKey }
 }
 
 function getModelCacheByProfile(
@@ -416,7 +699,7 @@ export function getProviderPresetDefaults(
   // Keep preset-pinned endpoints/models even when generic OpenAI env values
   // are present, but still read provider-specific credential env vars above.
   const routeDefaults =
-    preset === 'custom'
+    preset === 'custom' || preset === 'custom-anthropic'
       ? metadata
       : getProviderPresetUiMetadata(preset, {})
   return {
@@ -424,7 +707,13 @@ export function getProviderPresetDefaults(
     name: metadata.name,
     baseUrl: routeDefaults.baseUrl,
     model: routeDefaults.model,
-    apiKey: metadata.apiKey,
+    // The /provider custom Anthropic flow always saves a Bearer token. Keep
+    // direct ANTHROPIC_API_KEY/x-api-key setups out of that field so opening
+    // the preset cannot silently change their authentication scheme.
+    apiKey:
+      preset === 'custom-anthropic'
+        ? process.env.ANTHROPIC_AUTH_TOKEN?.trim() || undefined
+        : metadata.apiKey,
     requiresApiKey: metadata.requiresApiKey,
   }
 }
@@ -442,21 +731,13 @@ export function hasProviderProfiles(config = getGlobalConfig()): boolean {
 function hasProviderSelectionFlags(
   processEnv: NodeJS.ProcessEnv = process.env,
 ): boolean {
-  return (
-    processEnv.CLAUDE_CODE_USE_OPENAI !== undefined ||
-    processEnv.CLAUDE_CODE_USE_GEMINI !== undefined ||
-    processEnv.CLAUDE_CODE_USE_MISTRAL !== undefined ||
-    processEnv.CLAUDE_CODE_USE_GITHUB !== undefined ||
-    processEnv.CLAUDE_CODE_USE_BEDROCK !== undefined ||
-    processEnv.CLAUDE_CODE_USE_VERTEX !== undefined ||
-    processEnv.CLAUDE_CODE_USE_FOUNDRY !== undefined
-  )
+  return PROVIDER_SELECTION_FLAGS.some(flag => processEnv[flag] !== undefined)
 }
 
 /**
  * A "complete" explicit provider selection = a USE flag AND at least one
  * concrete config value that tells us WHERE to route (a base URL) or WHAT
- * to run (a model id). A bare `CLAUDE_CODE_USE_OPENAI=1` with nothing else
+ * to run (a model id). A bare `OPENCLAUDE_USE_OPENAI=1` with nothing else
  * is almost always a stale shell export from a previous session, not real
  * intent — and if we respect it, we skip the user's saved active profile
  * and fall back to hardcoded defaults (gpt-4o / api.openai.com), which is
@@ -470,16 +751,27 @@ function hasProviderSelectionFlags(
 function hasCompleteProviderSelection(
   processEnv: NodeJS.ProcessEnv = process.env,
 ): boolean {
+  if (isEnvTruthy(processEnv.OPENCLAUDE_USE_GEMINI_VERTEX)) {
+    return !!getGeminiVertexProjectId(processEnv) || geminiVertexAdcWillResolveProject(processEnv)
+  }
   if (resolveEnvOnlyProviderRouteId(processEnv) !== null) return true
+  if (
+    trimOrUndefined(processEnv.ANTHROPIC_BASE_URL) !== undefined &&
+    trimOrUndefined(processEnv.ANTHROPIC_MODEL) !== undefined &&
+    (trimOrUndefined(processEnv.ANTHROPIC_AUTH_TOKEN) !== undefined ||
+      trimOrUndefined(processEnv.ANTHROPIC_API_KEY) !== undefined)
+  ) {
+    return true
+  }
   if (!hasProviderSelectionFlags(processEnv)) return false
-  if (processEnv.CLAUDE_CODE_USE_OPENAI !== undefined) {
+  if (processEnv.OPENCLAUDE_USE_OPENAI !== undefined) {
     return (
       trimOrUndefined(processEnv.OPENAI_BASE_URL) !== undefined ||
       trimOrUndefined(processEnv.OPENAI_API_BASE) !== undefined ||
       trimOrUndefined(processEnv.OPENAI_MODEL) !== undefined
     )
   }
-  if (processEnv.CLAUDE_CODE_USE_GEMINI !== undefined) {
+  if (processEnv.OPENCLAUDE_USE_GEMINI !== undefined) {
     return (
       trimOrUndefined(processEnv.GEMINI_BASE_URL) !== undefined ||
       trimOrUndefined(processEnv.GEMINI_MODEL) !== undefined ||
@@ -487,14 +779,14 @@ function hasCompleteProviderSelection(
       trimOrUndefined(processEnv.GOOGLE_API_KEY) !== undefined
     )
   }
-  if (processEnv.CLAUDE_CODE_USE_MISTRAL !== undefined) {
+  if (processEnv.OPENCLAUDE_USE_MISTRAL !== undefined) {
     return (
       trimOrUndefined(processEnv.MISTRAL_BASE_URL) !== undefined ||
       trimOrUndefined(processEnv.MISTRAL_MODEL) !== undefined ||
       trimOrUndefined(processEnv.MISTRAL_API_KEY) !== undefined
     )
   }
-  if (processEnv.CLAUDE_CODE_USE_GITHUB !== undefined) {
+  if (processEnv.OPENCLAUDE_USE_GITHUB !== undefined) {
     return (
       trimOrUndefined(processEnv.GITHUB_ENTERPRISE_URL) !== undefined ||
       trimOrUndefined(processEnv.GITHUB_COPILOT_KEY) !== undefined ||
@@ -519,14 +811,14 @@ function hasConflictingProviderFlagsForProfile(
   }
 
   return (
-    (compatibilityMode !== 'openai' && processEnv.CLAUDE_CODE_USE_OPENAI !== undefined) ||
-    (compatibilityMode !== 'gemini' && processEnv.CLAUDE_CODE_USE_GEMINI !== undefined) ||
-    (compatibilityMode !== 'mistral' && processEnv.CLAUDE_CODE_USE_MISTRAL !== undefined) ||
+    (compatibilityMode !== 'openai' && processEnv.OPENCLAUDE_USE_OPENAI !== undefined) ||
+    (compatibilityMode !== 'gemini' && processEnv.OPENCLAUDE_USE_GEMINI !== undefined) ||
+    (compatibilityMode !== 'mistral' && processEnv.OPENCLAUDE_USE_MISTRAL !== undefined) ||
     (!isGithubCompatibilityMode(compatibilityMode) &&
-      processEnv.CLAUDE_CODE_USE_GITHUB !== undefined) ||
-    (compatibilityMode !== 'bedrock' && processEnv.CLAUDE_CODE_USE_BEDROCK !== undefined) ||
-    (compatibilityMode !== 'vertex' && processEnv.CLAUDE_CODE_USE_VERTEX !== undefined) ||
-    processEnv.CLAUDE_CODE_USE_FOUNDRY !== undefined
+      processEnv.OPENCLAUDE_USE_GITHUB !== undefined) ||
+    (compatibilityMode !== 'bedrock' && processEnv.OPENCLAUDE_USE_BEDROCK !== undefined) ||
+    (compatibilityMode !== 'vertex' && processEnv.OPENCLAUDE_USE_VERTEX !== undefined) ||
+    processEnv.OPENCLAUDE_USE_FOUNDRY !== undefined
   )
 }
 
@@ -535,6 +827,169 @@ function sameOptionalEnvValue(
   right: string | undefined,
 ): boolean {
   return trimOrUndefined(left) === trimOrUndefined(right)
+}
+
+function serializeProfileContextWindows(
+  modelField: string,
+  maxContextLength: number,
+  activeModel?: string,
+): string {
+  const models = parseModelList(modelField)
+  const configuredModels =
+    models.length > 0 ? models : [getPrimaryModel(modelField)]
+  // A saved /model choice can be valid for the provider catalog without
+  // being listed in profile.model. Include the model that will actually run
+  // so it does not fall back to a different context limit.
+  const selectedModel = trimOrUndefined(activeModel)
+  const contextModels = selectedModel
+    ? [...new Set([...configuredModels, selectedModel])]
+    : configuredModels
+
+  return JSON.stringify(
+    Object.fromEntries(
+      // Match resolveModelRuntimeLimits' query-stripped lookup key without
+      // changing case, [1m] tags, or the raw model selection and its options.
+      contextModels.map(model => [
+        model.split('?', 1)[0]?.trim() || model,
+        maxContextLength,
+      ]),
+    ),
+  )
+}
+
+/**
+ * Dedicated provider credential env vars a profile's API key must be mirrored
+ * into, for the family of vendors detected by exact base-URL host (and, where
+ * the caller has it, the resolved route id / vendor id). Single source of truth
+ * so live application, startup-env persistence, and env/profile alignment agree
+ * on which host owns which dedicated key — previously each path reconstructed
+ * the mapping independently and drifted (MiniMax was absent from the startup
+ * builder and the alignment check; MiMo used a substring match). Credentials
+ * detected by route id or profile shape (aimlapi, apismart, atlas, cloudflare,
+ * bankr, nvidia, …) keep their own predicates at each site.
+ */
+const HOST_DEDICATED_ROUTE_IDS = new Set([
+  'minimax',
+  'venice',
+  'xai',
+  'xiaomi-mimo',
+  'xiaomi-mimo-token',
+])
+
+/**
+ * Route identity already established for this exact profile in the managed
+ * process env (launch reconstruction). Honor it on reconcile reapply when the
+ * profile URL does not resolve to a different provider. Do not infer it from
+ * a URL substring, and do not copy it onto a different profile.
+ */
+function managedExplicitHostRouteId(
+  profile: ProviderProfile,
+  processEnv: NodeJS.ProcessEnv,
+): string | undefined {
+  if (trimOrUndefined(processEnv[PROFILE_ENV_APPLIED_ID]) !== profile.id) {
+    return undefined
+  }
+  const routeId = trimOrUndefined(processEnv.OPENCLAUDE_PROVIDER_ROUTE_ID)
+  if (!routeId || !HOST_DEDICATED_ROUTE_IDS.has(routeId)) {
+    return undefined
+  }
+  const resolvedFromUrl = resolveRouteIdFromBaseUrl(profile.baseUrl)
+  if (
+    resolvedFromUrl &&
+    resolvedFromUrl !== 'openai' &&
+    resolvedFromUrl !== routeId
+  ) {
+    return undefined
+  }
+  return routeId
+}
+
+function hostDedicatedRouteForProfile(
+  profile: ProviderProfile,
+  processEnv: NodeJS.ProcessEnv,
+  profileRoute: { routeId?: string; vendorId?: string },
+): { routeId?: string; vendorId?: string } {
+  const managedRouteId = managedExplicitHostRouteId(profile, processEnv)
+  if (
+    !managedRouteId ||
+    (profileRoute.routeId && HOST_DEDICATED_ROUTE_IDS.has(profileRoute.routeId))
+  ) {
+    return profileRoute
+  }
+  return { routeId: managedRouteId, vendorId: profileRoute.vendorId }
+}
+
+function getHostDedicatedCredentialEnv(
+  baseUrl: string | undefined,
+  apiKey: string,
+  route?: { routeId?: string; vendorId?: string },
+): Record<string, string> {
+  const env: Record<string, string> = {}
+  if (apiKey && resolveRouteIdFromBaseUrl(baseUrl) === 'orcarouter') {
+    env.ORCAROUTER_API_KEY = apiKey
+  }
+  if (apiKey && resolveRouteIdFromBaseUrl(baseUrl) === 'runcrate') {
+    env.RUNCRATE_API_KEY = apiKey
+  }
+  if (route?.routeId === 'xai' || isXaiBaseUrl(baseUrl)) {
+    env.XAI_API_KEY = apiKey
+  }
+  if (
+    route?.routeId === 'minimax' ||
+    route?.vendorId === 'minimax' ||
+    isMiniMaxBaseUrl(baseUrl)
+  ) {
+    env.MINIMAX_API_KEY = apiKey
+  }
+  if (route?.routeId === 'venice' || isVeniceBaseUrl(baseUrl)) {
+    env.VENICE_API_KEY = apiKey
+  }
+  if (
+    route?.routeId === 'xiaomi-mimo' ||
+    route?.routeId === 'xiaomi-mimo-token' ||
+    isXiaomiMimoBaseUrl(baseUrl)
+  ) {
+    env.MIMO_API_KEY = apiKey
+  }
+  return env
+}
+
+/**
+ * Whether the process env carries the profile-owned value for every dedicated
+ * host credential the profile expects. Uses getHostDedicatedCredentialEnv so
+ * the alignment contract can never fall behind what application/persistence
+ * mirror, including absent credentials on keyless profiles.
+ */
+function hostDedicatedCredentialsAligned(
+  processEnv: NodeJS.ProcessEnv,
+  profile: ProviderProfile,
+  includeApiKey: boolean,
+): boolean {
+  if (!includeApiKey) {
+    return true
+  }
+  if (!profile.apiKey &&
+    resolveRouteIdFromBaseUrl(profile.baseUrl) === 'orcarouter' &&
+    isManagedOrcarouterCredential(processEnv)) {
+    return false
+  }
+  if (!profile.apiKey &&
+    resolveRouteIdFromBaseUrl(profile.baseUrl) === 'runcrate' &&
+    isManagedRuncrateCredential(processEnv)) {
+    return false
+  }
+  const dedicated = getHostDedicatedCredentialEnv(
+    profile.baseUrl,
+    profile.apiKey ?? '',
+    hostDedicatedRouteForProfile(
+      profile,
+      processEnv,
+      resolveProfileRoute(profile.provider),
+    ),
+  )
+  return Object.entries(dedicated).every(([key, value]) =>
+    sameOptionalEnvValue(processEnv[key], value),
+  )
 }
 
 function isProcessEnvAlignedWithProfile(
@@ -563,19 +1018,21 @@ function isProcessEnvAlignedWithProfile(
       sameOptionalEnvValue(processEnv.ANTHROPIC_BASE_URL, profile.baseUrl) &&
       sameOptionalEnvValue(processEnv.ANTHROPIC_MODEL, primaryModel) &&
       (!includeApiKey ||
-        sameOptionalEnvValue(processEnv.ANTHROPIC_API_KEY, profile.apiKey))
+        (profile.provider === 'custom-anthropic'
+          ? sameOptionalEnvValue(processEnv.ANTHROPIC_AUTH_TOKEN, profile.apiKey)
+          : sameOptionalEnvValue(processEnv.ANTHROPIC_API_KEY, profile.apiKey)))
     )
   }
 
   if (compatibilityMode === 'mistral') {
     return (
-      processEnv.CLAUDE_CODE_USE_MISTRAL !== undefined &&
-      processEnv.CLAUDE_CODE_USE_GEMINI === undefined &&
-      processEnv.CLAUDE_CODE_USE_OPENAI === undefined &&
-      processEnv.CLAUDE_CODE_USE_GITHUB === undefined &&
-      processEnv.CLAUDE_CODE_USE_BEDROCK === undefined &&
-      processEnv.CLAUDE_CODE_USE_VERTEX === undefined &&
-      processEnv.CLAUDE_CODE_USE_FOUNDRY === undefined &&
+      processEnv.OPENCLAUDE_USE_MISTRAL !== undefined &&
+      processEnv.OPENCLAUDE_USE_GEMINI === undefined &&
+      processEnv.OPENCLAUDE_USE_OPENAI === undefined &&
+      processEnv.OPENCLAUDE_USE_GITHUB === undefined &&
+      processEnv.OPENCLAUDE_USE_BEDROCK === undefined &&
+      processEnv.OPENCLAUDE_USE_VERTEX === undefined &&
+      processEnv.OPENCLAUDE_USE_FOUNDRY === undefined &&
       sameOptionalEnvValue(processEnv.MISTRAL_BASE_URL, profile.baseUrl) &&
       sameOptionalEnvValue(processEnv.MISTRAL_MODEL, primaryModel) &&
       (!includeApiKey ||
@@ -585,13 +1042,13 @@ function isProcessEnvAlignedWithProfile(
 
   if (compatibilityMode === 'gemini') {
     return (
-      processEnv.CLAUDE_CODE_USE_GEMINI !== undefined &&
-      processEnv.CLAUDE_CODE_USE_MISTRAL === undefined &&
-      processEnv.CLAUDE_CODE_USE_OPENAI === undefined &&
-      processEnv.CLAUDE_CODE_USE_GITHUB === undefined &&
-      processEnv.CLAUDE_CODE_USE_BEDROCK === undefined &&
-      processEnv.CLAUDE_CODE_USE_VERTEX === undefined &&
-      processEnv.CLAUDE_CODE_USE_FOUNDRY === undefined &&
+      processEnv.OPENCLAUDE_USE_GEMINI !== undefined &&
+      processEnv.OPENCLAUDE_USE_MISTRAL === undefined &&
+      processEnv.OPENCLAUDE_USE_OPENAI === undefined &&
+      processEnv.OPENCLAUDE_USE_GITHUB === undefined &&
+      processEnv.OPENCLAUDE_USE_BEDROCK === undefined &&
+      processEnv.OPENCLAUDE_USE_VERTEX === undefined &&
+      processEnv.OPENCLAUDE_USE_FOUNDRY === undefined &&
       sameOptionalEnvValue(processEnv.GEMINI_BASE_URL, profile.baseUrl) &&
       sameOptionalEnvValue(processEnv.GEMINI_MODEL, primaryModel) &&
       (!includeApiKey ||
@@ -605,13 +1062,13 @@ function isProcessEnvAlignedWithProfile(
         ? deriveGithubEnterpriseUrl(profile.baseUrl)
         : undefined
     return (
-      processEnv.CLAUDE_CODE_USE_GITHUB !== undefined &&
-      processEnv.CLAUDE_CODE_USE_OPENAI === undefined &&
-      processEnv.CLAUDE_CODE_USE_GEMINI === undefined &&
-      processEnv.CLAUDE_CODE_USE_MISTRAL === undefined &&
-      processEnv.CLAUDE_CODE_USE_BEDROCK === undefined &&
-      processEnv.CLAUDE_CODE_USE_VERTEX === undefined &&
-      processEnv.CLAUDE_CODE_USE_FOUNDRY === undefined &&
+      processEnv.OPENCLAUDE_USE_GITHUB !== undefined &&
+      processEnv.OPENCLAUDE_USE_OPENAI === undefined &&
+      processEnv.OPENCLAUDE_USE_GEMINI === undefined &&
+      processEnv.OPENCLAUDE_USE_MISTRAL === undefined &&
+      processEnv.OPENCLAUDE_USE_BEDROCK === undefined &&
+      processEnv.OPENCLAUDE_USE_VERTEX === undefined &&
+      processEnv.OPENCLAUDE_USE_FOUNDRY === undefined &&
       sameOptionalEnvValue(processEnv.OPENAI_BASE_URL, profile.baseUrl) &&
       sameOptionalEnvValue(processEnv.OPENAI_MODEL, primaryModel) &&
       sameOptionalEnvValue(processEnv.GITHUB_ENTERPRISE_URL, expectedGheUrl) &&
@@ -623,13 +1080,13 @@ function isProcessEnvAlignedWithProfile(
 
   if (compatibilityMode === 'bedrock') {
     return (
-      processEnv.CLAUDE_CODE_USE_BEDROCK !== undefined &&
-      processEnv.CLAUDE_CODE_USE_OPENAI === undefined &&
-      processEnv.CLAUDE_CODE_USE_GEMINI === undefined &&
-      processEnv.CLAUDE_CODE_USE_MISTRAL === undefined &&
-      processEnv.CLAUDE_CODE_USE_GITHUB === undefined &&
-      processEnv.CLAUDE_CODE_USE_VERTEX === undefined &&
-      processEnv.CLAUDE_CODE_USE_FOUNDRY === undefined &&
+      processEnv.OPENCLAUDE_USE_BEDROCK !== undefined &&
+      processEnv.OPENCLAUDE_USE_OPENAI === undefined &&
+      processEnv.OPENCLAUDE_USE_GEMINI === undefined &&
+      processEnv.OPENCLAUDE_USE_MISTRAL === undefined &&
+      processEnv.OPENCLAUDE_USE_GITHUB === undefined &&
+      processEnv.OPENCLAUDE_USE_VERTEX === undefined &&
+      processEnv.OPENCLAUDE_USE_FOUNDRY === undefined &&
       sameOptionalEnvValue(processEnv.ANTHROPIC_MODEL, primaryModel) &&
       sameOptionalEnvValue(processEnv.ANTHROPIC_BEDROCK_BASE_URL, profile.baseUrl)
     )
@@ -637,40 +1094,52 @@ function isProcessEnvAlignedWithProfile(
 
   if (compatibilityMode === 'vertex') {
     return (
-      processEnv.CLAUDE_CODE_USE_VERTEX !== undefined &&
-      processEnv.CLAUDE_CODE_USE_OPENAI === undefined &&
-      processEnv.CLAUDE_CODE_USE_GEMINI === undefined &&
-      processEnv.CLAUDE_CODE_USE_MISTRAL === undefined &&
-      processEnv.CLAUDE_CODE_USE_GITHUB === undefined &&
-      processEnv.CLAUDE_CODE_USE_BEDROCK === undefined &&
-      processEnv.CLAUDE_CODE_USE_FOUNDRY === undefined &&
+      processEnv.OPENCLAUDE_USE_VERTEX !== undefined &&
+      processEnv.OPENCLAUDE_USE_OPENAI === undefined &&
+      processEnv.OPENCLAUDE_USE_GEMINI === undefined &&
+      processEnv.OPENCLAUDE_USE_MISTRAL === undefined &&
+      processEnv.OPENCLAUDE_USE_GITHUB === undefined &&
+      processEnv.OPENCLAUDE_USE_BEDROCK === undefined &&
+      processEnv.OPENCLAUDE_USE_FOUNDRY === undefined &&
       sameOptionalEnvValue(processEnv.ANTHROPIC_MODEL, primaryModel) &&
       sameOptionalEnvValue(processEnv.ANTHROPIC_VERTEX_BASE_URL, profile.baseUrl)
     )
   }
 
+  if ((profile.provider === 'chatgpt-plan') !==
+      (processEnv.OPENCLAUDE_PROVIDER_ROUTE_ID === 'chatgpt-plan')) return false
+
   const expectedContextWindows = profile.maxContextLength
-    ? JSON.stringify({
-        [primaryModel]: profile.maxContextLength,
-      })
+    ? serializeProfileContextWindows(
+        profile.model,
+        profile.maxContextLength,
+        primaryModel,
+      )
     : undefined
+  const isAimlapiRoute =
+    profile.provider === 'aimlapi' ||
+    resolveRouteIdFromBaseUrl(profile.baseUrl) === 'aimlapi'
 
   return (
-    processEnv.CLAUDE_CODE_USE_OPENAI !== undefined &&
-    processEnv.CLAUDE_CODE_USE_GEMINI === undefined &&
-    processEnv.CLAUDE_CODE_USE_MISTRAL === undefined &&
-    processEnv.CLAUDE_CODE_USE_GITHUB === undefined &&
-    processEnv.CLAUDE_CODE_USE_BEDROCK === undefined &&
-    processEnv.CLAUDE_CODE_USE_VERTEX === undefined &&
-    processEnv.CLAUDE_CODE_USE_FOUNDRY === undefined &&
+    processEnv.OPENCLAUDE_USE_OPENAI !== undefined &&
+    processEnv.OPENCLAUDE_USE_GEMINI === undefined &&
+    processEnv.OPENCLAUDE_USE_MISTRAL === undefined &&
+    processEnv.OPENCLAUDE_USE_GITHUB === undefined &&
+    processEnv.OPENCLAUDE_USE_BEDROCK === undefined &&
+    processEnv.OPENCLAUDE_USE_VERTEX === undefined &&
+    processEnv.OPENCLAUDE_USE_FOUNDRY === undefined &&
     sameOptionalEnvValue(processEnv.OPENAI_BASE_URL, profile.baseUrl) &&
     sameOptionalEnvValue(processEnv.OPENAI_MODEL, primaryModel) &&
     sameOptionalEnvValue(processEnv.OPENAI_API_FORMAT, profile.apiFormat) &&
+    sameOptionalEnvValue(
+      processEnv.OPENAI_AZURE_STYLE,
+      profile.azureStyle ? '1' : undefined,
+    ) &&
     sameOptionalEnvValue(processEnv.OPENAI_AUTH_HEADER, profile.authHeader) &&
     sameOptionalEnvValue(processEnv.OPENAI_AUTH_SCHEME, profile.authScheme) &&
     sameOptionalEnvValue(processEnv.OPENAI_AUTH_HEADER_VALUE, profile.authHeaderValue) &&
     sameOptionalEnvValue(
-      processEnv.CLAUDE_CODE_OPENAI_CONTEXT_WINDOWS,
+      processEnv.OPENCLAUDE_OPENAI_CONTEXT_WINDOWS,
       expectedContextWindows,
     ) &&
     (!includeApiKey ||
@@ -679,22 +1148,39 @@ function isProcessEnvAlignedWithProfile(
       ? !includeApiKey ||
         sameOptionalEnvValue(processEnv.BNKR_API_KEY, profile.apiKey)
       : true) &&
-    (isXaiBaseUrl(profile.baseUrl)
+    hostDedicatedCredentialsAligned(processEnv, profile, includeApiKey) &&
+    (isAimlapiRoute
       ? !includeApiKey ||
-        sameOptionalEnvValue(processEnv.XAI_API_KEY, profile.apiKey)
-      : true) &&
-    (profile.baseUrl?.toLowerCase().includes('api.venice.ai')
-      ? !includeApiKey ||
-        sameOptionalEnvValue(processEnv.VENICE_API_KEY, profile.apiKey)
-      : true) &&
-    (profile.baseUrl?.toLowerCase().includes('api.xiaomimimo.com') ||
-      profile.baseUrl?.toLowerCase().includes('api.mimo-v2.com')
-      ? !includeApiKey ||
-        sameOptionalEnvValue(processEnv.MIMO_API_KEY, profile.apiKey)
+        sameOptionalEnvValue(processEnv.AIMLAPI_API_KEY, profile.apiKey)
       : true) &&
     (profile.baseUrl?.toLowerCase().includes('atlascloud')
       ? !includeApiKey ||
         sameOptionalEnvValue(processEnv.ATLAS_CLOUD_API_KEY, profile.apiKey)
+      : true) &&
+    (isGmiCloudBaseUrl(profile.baseUrl)
+      ? !includeApiKey ||
+        sameOptionalEnvValue(processEnv.GMI_API_KEY, profile.apiKey)
+      : true) &&
+    (isApismartProfile(profile)
+      ? !includeApiKey ||
+        sameOptionalEnvValue(processEnv.APISMART_API_KEY, profile.apiKey)
+      : true) &&
+    (isApiRouteProfile(profile)
+      ? !includeApiKey ||
+        sameOptionalEnvValue(processEnv.API_ROUTE_API_KEY, profile.apiKey)
+      : true) &&
+    (isCommandcodeProfile(profile)
+      ? !includeApiKey ||
+        sameOptionalEnvValue(
+          processEnv.CMD_API_KEY ??
+            processEnv.COMMANDCODE_API_KEY ??
+            processEnv.COMMAND_CODE_API_KEY,
+          profile.apiKey,
+        )
+      : true) &&
+    (isClinePassProfile(profile)
+      ? !includeApiKey ||
+        sameOptionalEnvValue(processEnv.CLINE_API_KEY, profile.apiKey)
       : true) &&
     (isNearaiBaseUrl(profile.baseUrl)
       ? !includeApiKey ||
@@ -703,9 +1189,30 @@ function isProcessEnvAlignedWithProfile(
     (isFireworksBaseUrl(profile.baseUrl)
       ? !includeApiKey ||
         sameOptionalEnvValue(processEnv.FIREWORKS_API_KEY, profile.apiKey)
+      : true) &&
+    (isLongcatBaseUrl(profile.baseUrl)
+      ? !includeApiKey ||
+        sameOptionalEnvValue(processEnv.LONGCAT_API_KEY, profile.apiKey)
+      : true) &&
+    (resolveProfileRoute(profile.provider).routeId === 'rapid-mlx'
+      ? sameOptionalEnvValue(processEnv.OPENCLAUDE_PROVIDER_ROUTE_ID, 'rapid-mlx')
+      : trimOrUndefined(processEnv.OPENCLAUDE_PROVIDER_ROUTE_ID) !== 'rapid-mlx') &&
+    (isCloudflareBaseUrl(profile.baseUrl)
+      ? !includeApiKey ||
+        sameOptionalEnvValue(processEnv.CLOUDFLARE_API_TOKEN, profile.apiKey)
       : true)
   )
 }
+
+/**
+ * Sentinel `activeProviderProfileId` meaning "use built-in Anthropic", kept
+ * distinct from `undefined`. Without it, clearing the active id falls through
+ * to `profiles[0]` (see below), so a user with any saved third-party profile
+ * could never return to Anthropic from `/provider` without hand-editing
+ * `~/.openclaude.json` and restarting (#1426). Storing the sentinel preserves
+ * the saved profiles for re-selection while expressing "no third-party active".
+ */
+export const ANTHROPIC_DEFAULT_PROFILE_ID = '__anthropic_default__'
 
 export function getActiveProviderProfile(
   config = getGlobalConfig(),
@@ -716,7 +1223,79 @@ export function getActiveProviderProfile(
   }
 
   const activeId = trimOrUndefined(config.activeProviderProfileId)
+  // Explicit Anthropic selection: do not fall back to the first saved profile.
+  if (activeId === ANTHROPIC_DEFAULT_PROFILE_ID) {
+    return undefined
+  }
   return profiles.find(profile => profile.id === activeId) ?? profiles[0]
+}
+
+/** The env vars that select each kind of profile and hold its endpoint. */
+const PROFILE_ENDPOINT_ENV: Record<
+  ProfileCompatibilityMode,
+  { flag?: string; baseUrl: string }
+> = {
+  anthropic: { baseUrl: 'ANTHROPIC_BASE_URL' },
+  bedrock: { flag: 'OPENCLAUDE_USE_BEDROCK', baseUrl: 'ANTHROPIC_BEDROCK_BASE_URL' },
+  gemini: { flag: 'OPENCLAUDE_USE_GEMINI', baseUrl: 'GEMINI_BASE_URL' },
+  github: { flag: 'OPENCLAUDE_USE_GITHUB', baseUrl: 'OPENAI_BASE_URL' },
+  'github-enterprise': { flag: 'OPENCLAUDE_USE_GITHUB', baseUrl: 'OPENAI_BASE_URL' },
+  mistral: { flag: 'OPENCLAUDE_USE_MISTRAL', baseUrl: 'MISTRAL_BASE_URL' },
+  openai: { flag: 'OPENCLAUDE_USE_OPENAI', baseUrl: 'OPENAI_BASE_URL' },
+  vertex: { flag: 'OPENCLAUDE_USE_VERTEX', baseUrl: 'ANTHROPIC_VERTEX_BASE_URL' },
+}
+
+/**
+ * The saved profile this session sends requests to, if any. It can differ from
+ * the active profile in config, because another session can switch the shared
+ * active id. The applied id alone is not enough either: `--provider` replaces
+ * the endpoint after the profile was applied and leaves the markers in place.
+ */
+export function getSessionProviderProfile(
+  processEnv: NodeJS.ProcessEnv = process.env,
+): ProviderProfile | undefined {
+  const appliedId = trimOrUndefined(processEnv[PROFILE_ENV_APPLIED_ID])
+  const profile = appliedId
+    ? getProviderProfiles().find(candidate => candidate.id === appliedId)
+    : getActiveProviderProfile()
+  if (!profile) {
+    return undefined
+  }
+
+  const { compatibilityMode } = resolveProfileCompatibility(profile.provider)
+  const { flag, baseUrl } = PROFILE_ENDPOINT_ENV[compatibilityMode]
+  // Any other selection flag can win the routing, so only the profile's may be on.
+  return PROVIDER_SELECTION_FLAGS.every(
+    name => isEnvTruthy(processEnv[name]) === (name === flag),
+  ) &&
+    normalizeBaseUrl(processEnv[baseUrl] ?? '') ===
+      normalizeXiaomiMimoBaseUrl(profile.baseUrl)
+    ? profile
+    : undefined
+}
+
+/**
+ * Switch back to built-in Anthropic while keeping saved provider profiles.
+ * Clears the managed env this session (so the switch takes effect without a
+ * restart), records the Anthropic sentinel as the active id (so startup no
+ * longer replays a third-party profile), and removes the startup profile
+ * mirror file. Returns false when there was nothing to clear.
+ */
+export function clearActiveProviderProfile(
+  options?: ProfileFileLocation,
+): boolean {
+  const hadActiveProfile = getActiveProviderProfile() !== undefined
+
+  saveGlobalConfig(config => ({
+    ...config,
+    activeProviderProfileId: ANTHROPIC_DEFAULT_PROFILE_ID,
+    openaiAdditionalModelOptionsCache: [],
+  }))
+
+  clearProviderProfileEnvFromProcessEnv()
+  deleteProfileFile(options)
+
+  return hadActiveProfile
 }
 
 export function clearProviderProfileEnvFromProcessEnv(
@@ -731,6 +1310,7 @@ export function applyProviderProfileToProcessEnv(
   profile: ProviderProfile,
   options?: { primaryModel?: string },
 ): void {
+  delete process.env.OPENCLAUDE_USE_GEMINI_VERTEX
   const { route, compatibilityMode } = resolveProfileCompatibility(profile.provider)
   const primaryModel = options?.primaryModel ?? getPrimaryModel(profile.model)
   let profileEnv: ProfileEnv
@@ -757,7 +1337,7 @@ export function applyProviderProfileToProcessEnv(
       profileEnv = {
         ANTHROPIC_BASE_URL: profile.baseUrl,
         ANTHROPIC_MODEL: primaryModel,
-        ...(profile.apiKey ? { ANTHROPIC_API_KEY: profile.apiKey } : {}),
+        ...buildAnthropicCredentialEnv(profile.provider, profile.apiKey),
       }
     }
   } else if (compatibilityMode === 'mistral') {
@@ -792,6 +1372,8 @@ export function applyProviderProfileToProcessEnv(
       model: primaryModel,
       baseUrl: profile.baseUrl,
     })
+  } else if (profile.provider === 'chatgpt-plan') {
+    profileEnv = buildChatGPTPlanProfileEnv(primaryModel)
   } else {
     const capabilityRouteId = resolveProfileCapabilityRouteId(
       profile.provider,
@@ -802,13 +1384,48 @@ export function applyProviderProfileToProcessEnv(
     const normalizedProfileBaseUrl =
       route.routeId === 'xiaomi-mimo' || route.routeId === 'xiaomi-mimo-token'
         ? normalizeXiaomiMimoBaseUrl(profile.baseUrl) ?? profile.baseUrl
-        : profile.baseUrl
+        : route.routeId === 'apismart' && !profile.baseUrl?.trim()
+          ? getRouteDefaultBaseUrl('apismart') ?? profile.baseUrl
+          : route.routeId === 'concentrate' && !profile.baseUrl?.trim()
+            ? getRouteDefaultBaseUrl('concentrate') ?? profile.baseUrl
+            : route.routeId === 'api-route' && !profile.baseUrl?.trim()
+              ? getRouteDefaultBaseUrl('api-route') ?? profile.baseUrl
+              : route.routeId === 'commandcode' && !profile.baseUrl?.trim()
+                ? getRouteDefaultBaseUrl('commandcode') ?? profile.baseUrl
+                : route.routeId === 'gmi-cloud' && !profile.baseUrl?.trim()
+                  ? getRouteDefaultBaseUrl('gmi-cloud') ?? profile.baseUrl
+                  : profile.baseUrl
     const openAIProfileEnv: ProfileEnv = {
       OPENAI_BASE_URL: normalizedProfileBaseUrl,
       OPENAI_MODEL: primaryModel,
     }
+    // Keyless canonical profiles already accept the dedicated shell key.
+    // Reuse only actual shell input, not a key installed by this or another
+    // profile, including when another CLI removed this profile's saved key.
+    // Changing profile IDs does not change the origin of genuine shell input.
+    if (!profile.apiKey &&
+      resolveRouteIdFromBaseUrl(normalizedProfileBaseUrl) === 'orcarouter') {
+      const ambientKey = sanitizeApiKey(process.env.ORCAROUTER_API_KEY)
+      if (ambientKey && !isManagedOrcarouterCredential(process.env)) {
+        openAIProfileEnv.ORCAROUTER_API_KEY = ambientKey
+      }
+    }
+    if (!profile.apiKey &&
+      resolveRouteIdFromBaseUrl(normalizedProfileBaseUrl) === 'runcrate') {
+      const ambientKey = sanitizeApiKey(process.env.RUNCRATE_API_KEY)
+      if (ambientKey && !isManagedRuncrateCredential(process.env)) {
+        openAIProfileEnv.RUNCRATE_API_KEY = ambientKey
+      }
+    }
+    const isAimlapiProfile =
+      profile.provider === 'aimlapi' ||
+      route.routeId === 'aimlapi' ||
+      resolveRouteIdFromBaseUrl(profile.baseUrl) === 'aimlapi'
     if (supportsApiFormat && profile.apiFormat) {
       openAIProfileEnv.OPENAI_API_FORMAT = profile.apiFormat
+    }
+    if (profile.azureStyle) {
+      openAIProfileEnv.OPENAI_AZURE_STYLE = '1'
     }
     if (supportsAuthHeaders && profile.authHeader) {
       openAIProfileEnv.OPENAI_AUTH_HEADER = profile.authHeader
@@ -822,36 +1439,90 @@ export function applyProviderProfileToProcessEnv(
       }
     }
 
-    if (profile.apiKey) {
+    const withholdRetargetedApismartCredential =
+      route.routeId === 'apismart' && !isApismartProfile(profile)
+    const withholdRetargetedConcentrateCredential =
+      route.routeId === 'concentrate' && !isConcentrateProfile(profile)
+    const withholdRetargetedApiRouteCredential =
+      route.routeId === 'api-route' && !isApiRouteProfile(profile)
+    const withholdRetargetedLlmtrCredential =
+      route.routeId === 'llmtr' && !isLlmtrProfile(profile)
+    const withholdRetargetedMergeGatewayCredential =
+      route.routeId === 'merge-gateway' && !isMergeGatewayProfile(profile)
+    const withholdRetargetedCommandcodeCredential =
+      route.routeId === 'commandcode' && !isCommandcodeProfile(profile)
+    // A gmi-cloud profile's key belongs to GMI: never install it for another URL.
+    const withholdRetargetedGmiCloudCredential =
+      route.routeId === 'gmi-cloud' && !isGmiCloudBaseUrl(normalizedProfileBaseUrl)
+    if (
+      profile.apiKey &&
+      !withholdRetargetedApismartCredential &&
+      !withholdRetargetedConcentrateCredential &&
+      !withholdRetargetedApiRouteCredential &&
+      !withholdRetargetedLlmtrCredential &&
+      !withholdRetargetedMergeGatewayCredential &&
+      !withholdRetargetedCommandcodeCredential &&
+      !withholdRetargetedGmiCloudCredential
+    ) {
       openAIProfileEnv.OPENAI_API_KEY = profile.apiKey
-      if (route.vendorId === 'minimax' || profile.baseUrl.toLowerCase().includes('minimax')) {
-        openAIProfileEnv.MINIMAX_API_KEY = profile.apiKey
+      // Host/route-detected dedicated keys (xai, minimax, venice, mimo) come
+      // from the shared mapping so this path, startup persistence, and env
+      // alignment stay in lockstep. A generic OpenAI profile keeps an explicit
+      // host route only when this same profile's managed env already has it
+      // (launch reconstruction); reconcile must not drop that credential.
+      const dedicatedRoute = hostDedicatedRouteForProfile(
+        profile,
+        process.env,
+        route,
+      )
+      Object.assign(
+        openAIProfileEnv,
+        getHostDedicatedCredentialEnv(
+          profile.baseUrl,
+          profile.apiKey,
+          dedicatedRoute,
+        ),
+      )
+      if (
+        dedicatedRoute.routeId &&
+        HOST_DEDICATED_ROUTE_IDS.has(dedicatedRoute.routeId) &&
+        route.routeId !== dedicatedRoute.routeId
+      ) {
+        openAIProfileEnv.OPENCLAUDE_PROVIDER_ROUTE_ID = dedicatedRoute.routeId
       }
       if (
         route.gatewayId === 'nvidia-nim' ||
-        profile.baseUrl.toLowerCase().includes('nvidia') ||
-        profile.baseUrl.toLowerCase().includes('integrate.api.nvidia')
+        normalizedProfileBaseUrl.toLowerCase().includes('nvidia') ||
+        normalizedProfileBaseUrl.toLowerCase().includes('integrate.api.nvidia')
       ) {
         openAIProfileEnv.NVIDIA_API_KEY = profile.apiKey
       }
-      if (route.routeId === 'bankr' || profile.baseUrl.toLowerCase().includes('bankr')) {
+      if (route.routeId === 'bankr' || normalizedProfileBaseUrl.toLowerCase().includes('bankr')) {
         openAIProfileEnv.BNKR_API_KEY = profile.apiKey
       }
-      if (route.routeId === 'xai' || isXaiBaseUrl(profile.baseUrl)) {
-        openAIProfileEnv.XAI_API_KEY = profile.apiKey
+      if (isAimlapiProfile) {
+        openAIProfileEnv.AIMLAPI_API_KEY = profile.apiKey
       }
-      if (route.routeId === 'venice' || profile.baseUrl.toLowerCase().includes('api.venice.ai')) {
-        openAIProfileEnv.VENICE_API_KEY = profile.apiKey
-      }
-      if (
-        route.routeId === 'xiaomi-mimo' ||
-        route.routeId === 'xiaomi-mimo-token' ||
-        isXiaomiMimoBaseUrl(profile.baseUrl)
-      ) {
-        openAIProfileEnv.MIMO_API_KEY = profile.apiKey
-      }
-      if (route.routeId === 'atlas-cloud' || profile.baseUrl.toLowerCase().includes('atlascloud')) {
+      if (route.routeId === 'atlas-cloud' || normalizedProfileBaseUrl.toLowerCase().includes('atlascloud')) {
         openAIProfileEnv.ATLAS_CLOUD_API_KEY = profile.apiKey
+      }
+      if (isGmiCloudBaseUrl(normalizedProfileBaseUrl)) {
+        openAIProfileEnv.GMI_API_KEY = profile.apiKey
+      }
+      if (isApismartProfile(profile)) {
+        openAIProfileEnv.APISMART_API_KEY = profile.apiKey
+      }
+      if (isConcentrateProfile(profile)) {
+        openAIProfileEnv.CONCENTRATE_API_KEY = profile.apiKey
+      }
+      if (isApiRouteProfile(profile)) {
+        openAIProfileEnv.API_ROUTE_API_KEY = profile.apiKey
+      }
+      if (isCommandcodeProfile(profile)) {
+        openAIProfileEnv.CMD_API_KEY = profile.apiKey
+      }
+      if (isClinePassProfile(profile)) {
+        openAIProfileEnv.CLINE_API_KEY = profile.apiKey
       }
       if (route.routeId === 'nearai' || isNearaiBaseUrl(profile.baseUrl)) {
         openAIProfileEnv.NEARAI_API_KEY = profile.apiKey
@@ -859,14 +1530,155 @@ export function applyProviderProfileToProcessEnv(
       if (route.routeId === 'fireworks' || isFireworksBaseUrl(profile.baseUrl)) {
         openAIProfileEnv.FIREWORKS_API_KEY = profile.apiKey
       }
+      if (isLongcatBaseUrl(profile.baseUrl)) {
+        openAIProfileEnv.LONGCAT_API_KEY = profile.apiKey
+      }
+      // Gate on the Workers AI path predicate (isCloudflareBaseUrl: exact
+      // api.cloudflare.com host AND the `/client/v4/accounts/<id>/ai/v1` path),
+      // not the saved route id and not the host alone. A cloudflare profile
+      // retargeted to the shared gateway.ai.cloudflare.com AI Gateway host, or
+      // to a non-Workers api.cloudflare.com REST path, keeps
+      // routeId === 'cloudflare' yet is not a Workers AI endpoint — mirroring
+      // CLOUDFLARE_API_TOKEN on the route id (or on host alone) would leak the
+      // token to it. The sibling sites (isProcessEnvAlignedWithProfile,
+      // buildOpenAICompatibleStartupEnv) key on the same isCloudflareBaseUrl
+      // path predicate.
+      if (isCloudflareBaseUrl(profile.baseUrl)) {
+        openAIProfileEnv.CLOUDFLARE_API_TOKEN = profile.apiKey
+      }
+    }
+    if (isAimlapiProfile) {
+      openAIProfileEnv.OPENCLAUDE_PROVIDER_ROUTE_ID = 'aimlapi'
+      // The ambient AIMLAPI_API_KEY is the canonical aimlapi.com credential.
+      // Only forward it when the profile targets the canonical inference host;
+      // a keyless `aimlapi` profile can point at a user-controlled proxy, and
+      // injecting the credential there would leak it. This mirrors the
+      // guided-flow validation, which also gates on the canonical URL. A missing
+      // base URL resolves to the aimlapi default (which is canonical), so treat
+      // it as canonical rather than passing undefined into the string helper.
+      if (!profile.baseUrl || isCanonicalAimlapiInferenceBaseUrl(profile.baseUrl)) {
+        const ambientAimlapiKey =
+          trimOrUndefined(process.env.AIMLAPI_API_KEY) ??
+          trimOrUndefined(process.env.OPENAI_API_KEY)
+        openAIProfileEnv.OPENAI_API_KEY =
+          openAIProfileEnv.OPENAI_API_KEY ?? ambientAimlapiKey
+        openAIProfileEnv.AIMLAPI_API_KEY =
+          openAIProfileEnv.AIMLAPI_API_KEY ?? ambientAimlapiKey
+      }
+    }
+    // Preserve the selected Ollama route even when the profile points at a
+    // reverse proxy whose URL has no Ollama-specific hostname or port. Web
+    // search discovery uses this marker to distinguish that endpoint from a
+    // generic OpenAI-compatible profile.
+    if (route.routeId === 'ollama') {
+      openAIProfileEnv.OPENCLAUDE_PROVIDER_ROUTE_ID = 'ollama'
+    }
+    // Preserve explicit Rapid-MLX selection across env-based route resolution
+    // and relaunch without globally claiming shared port 8000 for other local
+    // servers (such as vLLM).
+    if (route.routeId === 'rapid-mlx' || route.routeId === 'cline') {
+      openAIProfileEnv.OPENCLAUDE_PROVIDER_ROUTE_ID = route.routeId
+    }
+    // Keep ApiSmart route identity even when the profile is retargeted to a
+    // proxy. Dedicated credentials stay withheld above; the route id is what
+    // lets buildLaunchEnv refuse ambient APISMART_API_KEY / mirrored
+    // OPENAI_API_KEY on relaunch (AIMLAPI parity).
+    if (route.routeId === 'apismart') {
+      openAIProfileEnv.OPENCLAUDE_PROVIDER_ROUTE_ID = 'apismart'
+      // Keyless canonical ApiSmart profiles resolve ambient dedicated
+      // credentials the same way AIMLAPI does. Proxy / non-canonical hosts
+      // must not receive the ambient key.
+      if (isApismartProfile(profile)) {
+        const ambientApismartKey = sanitizeApiKey(process.env.APISMART_API_KEY)
+        if (ambientApismartKey) {
+          openAIProfileEnv.OPENAI_API_KEY =
+            openAIProfileEnv.OPENAI_API_KEY ?? ambientApismartKey
+          openAIProfileEnv.APISMART_API_KEY =
+            openAIProfileEnv.APISMART_API_KEY ?? ambientApismartKey
+        }
+      }
+    }
+    // Stamp dedicated Concentrate profile identity and mirror its credential so
+    // the saved profile relaunches authenticated.
+    if (route.routeId === 'concentrate') {
+      openAIProfileEnv.OPENCLAUDE_PROVIDER_ROUTE_ID = 'concentrate'
+      // Keyless canonical Concentrate profiles may resolve the ambient dedicated
+      // credential the same way ApiSmart does.
+      if (isConcentrateProfile(profile) && !profile.apiKey) {
+        const ambientConcentrateKey = sanitizeApiKey(
+          process.env.CONCENTRATE_API_KEY,
+        )
+        if (ambientConcentrateKey) {
+          openAIProfileEnv.OPENAI_API_KEY =
+            openAIProfileEnv.OPENAI_API_KEY ?? ambientConcentrateKey
+          openAIProfileEnv.CONCENTRATE_API_KEY = ambientConcentrateKey
+        }
+      }
+    }
+    if (route.routeId === 'api-route') {
+      openAIProfileEnv.OPENCLAUDE_PROVIDER_ROUTE_ID = 'api-route'
+      if (isApiRouteProfile(profile) && !profile.apiKey) {
+        const ambientApiRouteKey = sanitizeApiKey(process.env.API_ROUTE_API_KEY)
+        if (ambientApiRouteKey) {
+          openAIProfileEnv.OPENAI_API_KEY =
+            openAIProfileEnv.OPENAI_API_KEY ?? ambientApiRouteKey
+          openAIProfileEnv.API_ROUTE_API_KEY = ambientApiRouteKey
+        }
+      }
+    }
+    if (route.routeId === 'merge-gateway' || isMergeGatewayProfile(profile)) {
+      openAIProfileEnv.OPENCLAUDE_PROVIDER_ROUTE_ID = 'merge-gateway'
+      if (isMergeGatewayProfile(profile)) {
+        // Reuse the source-profile guards above: retargeting a protected
+        // provider to Merge does not transfer ownership of its saved key.
+        const mergeKey =
+          sanitizeApiKey(openAIProfileEnv.OPENAI_API_KEY) ||
+          (route.routeId === 'merge-gateway'
+            ? sanitizeApiKey(process.env.MERGE_GATEWAY_API_KEY)
+            : undefined)
+        if (mergeKey) openAIProfileEnv.MERGE_GATEWAY_API_KEY = mergeKey
+      }
+    }
+    // A keyless canonical LLMTR profile may use the dedicated credential from
+    // the ambient environment. Profile application clears all managed provider
+    // variables before installing this object, so adopt it here while the
+    // canonical endpoint boundary is still known. Never carry it to a
+    // retargeted profile.
+    if (route.routeId === 'llmtr') {
+      openAIProfileEnv.OPENCLAUDE_PROVIDER_ROUTE_ID = 'llmtr'
+      if (isLlmtrProfile(profile) && !profile.apiKey) {
+        const ambientLlmtrKey = sanitizeApiKey(process.env.LLMTR_API_KEY)
+        if (ambientLlmtrKey) {
+          openAIProfileEnv.OPENAI_API_KEY =
+            openAIProfileEnv.OPENAI_API_KEY ?? ambientLlmtrKey
+          openAIProfileEnv.LLMTR_API_KEY = ambientLlmtrKey
+        }
+      }
+    }
+    if (isCommandcodeProfile(profile)) {
+      openAIProfileEnv.OPENCLAUDE_PROVIDER_ROUTE_ID = 'commandcode'
+      if (!profile.apiKey) {
+        const ambientCommandcodeKey =
+          sanitizeApiKey(process.env.CMD_API_KEY) ||
+          sanitizeApiKey(process.env.COMMANDCODE_API_KEY) ||
+          sanitizeApiKey(process.env.COMMAND_CODE_API_KEY)
+        if (ambientCommandcodeKey) {
+          openAIProfileEnv.OPENAI_API_KEY =
+            openAIProfileEnv.OPENAI_API_KEY ?? ambientCommandcodeKey
+          openAIProfileEnv.CMD_API_KEY = ambientCommandcodeKey
+        }
+      }
     }
     if (route.gatewayId === 'nvidia-nim') {
       openAIProfileEnv.NVIDIA_NIM = '1'
     }
     if (profile.maxContextLength) {
-      openAIProfileEnv.CLAUDE_CODE_OPENAI_CONTEXT_WINDOWS = JSON.stringify({
-        [primaryModel]: profile.maxContextLength,
-      })
+      openAIProfileEnv.OPENCLAUDE_OPENAI_CONTEXT_WINDOWS =
+        serializeProfileContextWindows(
+          profile.model,
+          profile.maxContextLength,
+          primaryModel,
+        )
     }
 
     profileEnv = openAIProfileEnv
@@ -884,6 +1696,17 @@ export function applyProviderProfileToProcessEnv(
   Object.assign(process.env, nextEnv)
   process.env[PROFILE_ENV_APPLIED_FLAG] = '1'
   process.env[PROFILE_ENV_APPLIED_ID] = profile.id
+  if (
+    profile.authHeader ||
+    profile.authScheme ||
+    profile.authHeaderValue
+  ) {
+    // Mark the custom-auth trio as profile-managed so a retargeted launch can
+    // discard it without depending on the saved values staying unchanged.
+    process.env[PROFILE_OPENAI_AUTH_MANAGED] = '1'
+  }
+  rememberManagedOrcarouterCredential(profile)
+  rememberManagedRuncrateCredential(profile)
 }
 
 export function applyActiveProviderProfileFromConfig(
@@ -894,10 +1717,37 @@ export function applyActiveProviderProfileFromConfig(
   },
 ): ProviderProfile | undefined {
   const processEnv = options?.processEnv ?? process.env
+
+  // Built-in Anthropic is an explicit active state recorded as the sentinel,
+  // not "no active profile". getActiveProviderProfile() resolves the sentinel
+  // to undefined, so without this guard we would return below without marking
+  // provider env as handled; buildStartupEnvFromProfile() then treats the
+  // profile mirror that clearActiveProviderProfile() deleted as a fresh install
+  // and synthesizes the default Twigpine OpenGateway env, bouncing the user off
+  // built-in Anthropic on the next launch (#1429). Clear any managed provider
+  // env and set the applied flag so the legacy/fresh-install fallback is
+  // suppressed. An explicit startup provider selection still wins for the
+  // current session, matching the saved-profile branch below.
+  if (
+    trimOrUndefined(config.activeProviderProfileId) === ANTHROPIC_DEFAULT_PROFILE_ID
+  ) {
+    if (!options?.force && hasCompleteProviderSelection(processEnv)) {
+      return undefined
+    }
+    clearProviderProfileEnvFromProcessEnv(processEnv)
+    processEnv[PROFILE_ENV_APPLIED_FLAG] = '1'
+    return undefined
+  }
+
   const activeProfile = getActiveProviderProfile(config)
   if (!activeProfile) {
     return undefined
   }
+
+  // Bootstrap older inherited environments while the matching saved keyed
+  // record is available; new environments already carry their fingerprint.
+  rememberManagedOrcarouterCredential(activeProfile, processEnv)
+  rememberManagedRuncrateCredential(activeProfile, processEnv)
 
   const isCurrentEnvProfileManaged =
     processEnv[PROFILE_ENV_APPLIED_FLAG] === '1' &&
@@ -907,7 +1757,7 @@ export function applyActiveProviderProfileFromConfig(
     // Respect explicit startup provider intent. Auto-heal only when this
     // exact active profile previously applied the current env.
     // NOTE: we gate on hasCompleteProviderSelection (flag + concrete config)
-    // rather than hasProviderSelectionFlags alone. A bare CLAUDE_CODE_USE_*=1
+    // rather than hasProviderSelectionFlags alone. A bare OPENCLAUDE_USE_*=1
     // with no BASE_URL/MODEL is almost always a stale shell export, not
     // intent — respecting it would skip the saved profile and fall through
     // to hardcoded provider defaults, which surfaces as "my saved provider
@@ -955,9 +1805,9 @@ function profileContentSignature(profile: ProviderProfile): string {
 
 export function addProviderProfile(
   input: ProviderProfileInput,
-  options?: { makeActive?: boolean },
+  options?: { makeActive?: boolean } & ProviderProfileWriteOptions,
 ): ProviderProfile | null {
-  const profile = toProfile(input)
+  const profile = toProfile(input, undefined, options)
   if (!profile) {
     return null
   }
@@ -969,26 +1819,33 @@ export function addProviderProfile(
   saveGlobalConfig(current => {
     const currentProfiles = getProviderProfiles(current)
     const currentActive = trimOrUndefined(current.activeProviderProfileId)
-
-    // Reuse an existing identical profile rather than appending a duplicate.
     const duplicate = currentProfiles.find(
       existing => profileContentSignature(existing) === signature,
     )
-    if (duplicate) {
-      resolvedProfile = duplicate
-      const nextActiveId =
-        makeActive || !currentActive ||
-          !currentProfiles.some(p => p.id === currentActive)
-          ? duplicate.id
-          : currentActive
-      return { ...current, activeProviderProfileId: nextActiveId }
+    resolvedProfile = duplicate ?? profile
+    const nextProfiles = duplicate ? currentProfiles : [...currentProfiles, profile]
+    // Resolve the *effective* active id the same way getActiveProviderProfile
+    // does, so adding a profile with makeActive:false preserves whatever is
+    // actually active now rather than silently switching the user (#1426):
+    //   - Anthropic sentinel               -> built-in Anthropic (keep sentinel)
+    //   - explicit id for a saved profile  -> that profile
+    //   - stale or unset id with profiles  -> implicit first profile
+    //   - no saved profiles                -> nothing active yet
+    // The stale-id case matters: getActiveProviderProfile() falls back to
+    // profiles[0] for an id whose profile was deleted, so makeActive:false must
+    // keep profiles[0] and not promote the newly added profile.
+    let effectiveActiveId: string | undefined
+    if (currentActive === ANTHROPIC_DEFAULT_PROFILE_ID) {
+      effectiveActiveId = ANTHROPIC_DEFAULT_PROFILE_ID
+    } else if (currentActive && currentProfiles.some(p => p.id === currentActive)) {
+      effectiveActiveId = currentActive
+    } else if (currentProfiles.length > 0) {
+      effectiveActiveId = currentProfiles[0].id
+    } else {
+      effectiveActiveId = undefined
     }
-
-    const nextProfiles = [...currentProfiles, profile]
     const nextActiveId =
-      makeActive || !currentActive || !nextProfiles.some(p => p.id === currentActive)
-        ? profile.id
-        : currentActive
+      makeActive || effectiveActiveId === undefined ? resolvedProfile.id : effectiveActiveId
 
     return {
       ...current,
@@ -1009,8 +1866,9 @@ export function addProviderProfile(
 export function updateProviderProfile(
   profileId: string,
   input: ProviderProfileInput,
+  options?: ProviderProfileWriteOptions,
 ): ProviderProfile | null {
-  const updatedProfile = toProfile(input, profileId)
+  const updatedProfile = toProfile(input, profileId, options)
   if (!updatedProfile) {
     return null
   }
@@ -1029,6 +1887,8 @@ export function updateProviderProfile(
     }
 
     wasUpdated = true
+    rememberManagedOrcarouterCredential(currentProfiles[profileIndex]!)
+    rememberManagedRuncrateCredential(currentProfiles[profileIndex]!)
 
     const nextProfiles = [...currentProfiles]
     nextProfiles[profileIndex] = updatedProfile
@@ -1039,8 +1899,12 @@ export function updateProviderProfile(
     delete cacheByProfile[profileId]
 
     const currentActive = trimOrUndefined(current.activeProviderProfileId)
+    // Updating any profile must not reactivate profiles[0] when the user is on
+    // built-in Anthropic — the sentinel is a valid active state to preserve.
     const nextActiveId =
-      currentActive && nextProfiles.some(profile => profile.id === currentActive)
+      currentActive &&
+      (currentActive === ANTHROPIC_DEFAULT_PROFILE_ID ||
+        nextProfiles.some(profile => profile.id === currentActive))
         ? currentActive
         : nextProfiles[0]?.id
 
@@ -1062,10 +1926,33 @@ export function updateProviderProfile(
   }
 
   if (shouldApply) {
-    applyProviderProfileToProcessEnv(updatedProfile)
+    setActiveProviderProfile(profileId)
   }
 
   return updatedProfile
+}
+
+/**
+ * Change only a saved profile's compaction model. Compaction reads it from
+ * config on each run, so unlike updateProviderProfile this does not re-apply
+ * the active profile to the running session.
+ */
+export function setProviderProfileCompactModel(
+  profileId: string,
+  compactModel: string | undefined,
+): ProviderProfile | null {
+  saveGlobalConfig(current => ({
+    ...current,
+    providerProfiles: getProviderProfiles(current).map(profile =>
+      profile.id === profileId ? { ...profile, compactModel } : profile,
+    ),
+  }))
+
+  // saveGlobalConfig only logs a failed write, so check what was saved.
+  const saved = getProviderProfiles().find(profile => profile.id === profileId)
+  return saved && saved.compactModel === trimOrUndefined(compactModel)
+    ? saved
+    : null
 }
 
 export function persistActiveProviderProfileModel(
@@ -1118,9 +2005,14 @@ export function getProfileModelOptions(
   config = getGlobalConfig(),
 ): ModelOption[] {
   const configuredOptions = getConfiguredProfileModelOptions(profile)
+  const routeId = resolveProfileCapabilityRouteId(profile.provider, profile.baseUrl)
+  const localEndpoint = isLocalProviderUrl(profile.baseUrl)
   return mergeModelOptionsByValue(
     configuredOptions,
-    getModelCacheByProfile(profile.id, config),
+    getModelCacheByProfile(profile.id, config).filter(option =>
+      typeof option.value === 'string' &&
+      isCurrentMiniMaxModelOption(option.value, routeId, localEndpoint),
+    ),
   )
 }
 
@@ -1130,14 +2022,51 @@ function buildOpenAICompatibleStartupEnv(
   if (isCodexBaseUrl(activeProfile.baseUrl)) {
     return null
   }
+  const activeProfileRouteId = resolveProfileRoute(activeProfile.provider).routeId
+  const normalizedBaseUrl =
+    activeProfileRouteId === 'api-route' && !activeProfile.baseUrl?.trim()
+      ? getRouteDefaultBaseUrl('api-route') ?? activeProfile.baseUrl
+      : activeProfile.baseUrl
+  const withholdRetargetedApismartCredential =
+    activeProfileRouteId === 'apismart' &&
+    !isApismartProfile(activeProfile)
+  const withholdRetargetedConcentrateCredential =
+    activeProfileRouteId === 'concentrate' &&
+    !isConcentrateProfile(activeProfile)
+  const withholdRetargetedApiRouteCredential =
+    activeProfileRouteId === 'api-route' && !isApiRouteProfile(activeProfile)
+  const withholdRetargetedLlmtrCredential =
+    activeProfileRouteId === 'llmtr' && !isLlmtrProfile(activeProfile)
+  const withholdRetargetedMergeGatewayCredential =
+    activeProfileRouteId === 'merge-gateway' && !isMergeGatewayProfile(activeProfile)
+  const withholdRetargetedCommandcodeCredential =
+    activeProfileRouteId === 'commandcode' &&
+    !isCommandcodeProfile(activeProfile)
+  const isAimlapiProfile =
+    activeProfile.provider === 'aimlapi' ||
+    resolveRouteIdFromBaseUrl(activeProfile.baseUrl) === 'aimlapi'
+  const isConcentrateProfileFlag = isConcentrateProfile(activeProfile)
+  const isApiRouteProfileFlag = isApiRouteProfile(activeProfile)
+  const isLlmtrProfileFlag = isLlmtrProfile(activeProfile)
+  const isMergeGatewayProfileFlag = isMergeGatewayProfile(activeProfile)
+  const isCommandcodeProfileFlag = isCommandcodeProfile(activeProfile)
 
-  if (activeProfile.apiKey) {
+  if (
+    activeProfile.apiKey &&
+    !withholdRetargetedApismartCredential &&
+    !withholdRetargetedConcentrateCredential &&
+    !withholdRetargetedApiRouteCredential &&
+    !withholdRetargetedLlmtrCredential &&
+    !withholdRetargetedMergeGatewayCredential &&
+    !withholdRetargetedCommandcodeCredential
+  ) {
     const strictEnv = buildOpenAIProfileEnv({
       goal: 'balanced',
       model: activeProfile.model,
-      baseUrl: activeProfile.baseUrl,
+      baseUrl: normalizedBaseUrl,
       apiKey: activeProfile.apiKey,
       apiFormat: activeProfile.apiFormat,
+      azureStyle: activeProfile.azureStyle ? '1' : undefined,
       authHeader: activeProfile.authHeader,
       authScheme: activeProfile.authScheme,
       authHeaderValue: activeProfile.authHeaderValue,
@@ -1145,11 +2074,65 @@ function buildOpenAICompatibleStartupEnv(
       processEnv: {},
     })
     if (strictEnv) {
+      if (activeProfile.maxContextLength) {
+        strictEnv.OPENCLAUDE_OPENAI_CONTEXT_WINDOWS =
+          serializeProfileContextWindows(
+            activeProfile.model,
+            activeProfile.maxContextLength,
+          )
+      }
+      // The strict env omitted the host-detected dedicated keys, so a keyed
+      // generic profile on a canonical MiniMax/Venice/xAI/MiMo host persisted
+      // only OPENAI_API_KEY and relaunched without its dedicated credential.
+      // Mirror them from the shared mapping, same as the fallback path below.
+      Object.assign(
+        strictEnv,
+        getHostDedicatedCredentialEnv(
+          activeProfile.baseUrl,
+          activeProfile.apiKey,
+        ),
+      )
+      if (isAimlapiProfile) {
+        strictEnv.AIMLAPI_API_KEY = activeProfile.apiKey
+        strictEnv.OPENCLAUDE_PROVIDER_ROUTE_ID = 'aimlapi'
+      }
+      if (activeProfileRouteId === 'ollama') {
+        strictEnv.OPENCLAUDE_PROVIDER_ROUTE_ID = 'ollama'
+      }
+      if (activeProfileRouteId === 'rapid-mlx' || activeProfileRouteId === 'cline') {
+        strictEnv.OPENCLAUDE_PROVIDER_ROUTE_ID = activeProfileRouteId
+      }
       // Atlas Cloud is dedicatedCredentialsOnly: its route ignores
       // OPENAI_API_KEY, so a generic OpenAI profile pointed at Atlas must
       // persist the dedicated key too or it relaunches unauthenticated.
       if (activeProfile.baseUrl?.toLowerCase().includes('atlascloud')) {
         strictEnv.ATLAS_CLOUD_API_KEY = activeProfile.apiKey
+      }
+      // GMI Cloud is dedicatedCredentialsOnly too.
+      if (isGmiCloudBaseUrl(activeProfile.baseUrl)) {
+        strictEnv.GMI_API_KEY = activeProfile.apiKey
+      }
+      if (isApismartProfile(activeProfile)) {
+        strictEnv.APISMART_API_KEY = activeProfile.apiKey
+      }
+      if (isConcentrateProfileFlag) {
+        strictEnv.CONCENTRATE_API_KEY = activeProfile.apiKey
+      }
+      if (isApiRouteProfileFlag) {
+        strictEnv.API_ROUTE_API_KEY = activeProfile.apiKey
+        strictEnv.OPENCLAUDE_PROVIDER_ROUTE_ID = 'api-route'
+      }
+      if (isLlmtrProfileFlag) {
+        strictEnv.LLMTR_API_KEY = activeProfile.apiKey
+      }
+      if (isMergeGatewayProfileFlag) {
+        strictEnv.MERGE_GATEWAY_API_KEY = activeProfile.apiKey
+      }
+      if (isCommandcodeProfileFlag) {
+        strictEnv.CMD_API_KEY = activeProfile.apiKey
+      }
+      if (isClinePassProfile(activeProfile)) {
+        strictEnv.CLINE_API_KEY = activeProfile.apiKey
       }
       if (isNearaiBaseUrl(activeProfile.baseUrl)) {
         strictEnv.NEARAI_API_KEY = activeProfile.apiKey
@@ -1157,51 +2140,147 @@ function buildOpenAICompatibleStartupEnv(
       if (isFireworksBaseUrl(activeProfile.baseUrl)) {
         strictEnv.FIREWORKS_API_KEY = activeProfile.apiKey
       }
+      if (isLongcatBaseUrl(activeProfile.baseUrl)) {
+        strictEnv.LONGCAT_API_KEY = activeProfile.apiKey
+      }
+      // Cloudflare's transport reads the dedicated CLOUDFLARE_API_TOKEN; mirror
+      // it like nearai/fireworks, but only when the base URL is a real Workers
+      // AI endpoint per the isCloudflareBaseUrl path predicate (exact
+      // api.cloudflare.com host AND the `/client/v4/accounts/<id>/ai/v1` path),
+      // so a keyed Cloudflare profile's persisted startup env stays consistent
+      // and re-detects correctly after relaunch without persisting the token
+      // for a non-Workers api.cloudflare.com path or the shared AI Gateway host.
+      if (isCloudflareBaseUrl(activeProfile.baseUrl)) {
+        strictEnv.CLOUDFLARE_API_TOKEN = activeProfile.apiKey
+      }
       return applySupportedProfileCustomHeaders(activeProfile, strictEnv)
     }
   }
 
   const env: ProfileEnv = {
-    OPENAI_BASE_URL: activeProfile.baseUrl,
+    OPENAI_BASE_URL: normalizedBaseUrl,
     OPENAI_MODEL: getPrimaryModel(activeProfile.model),
     ...(activeProfile.apiFormat ? { OPENAI_API_FORMAT: activeProfile.apiFormat } : {}),
+    ...(activeProfile.azureStyle ? { OPENAI_AZURE_STYLE: '1' } : {}),
     ...(activeProfile.authHeader ? { OPENAI_AUTH_HEADER: activeProfile.authHeader } : {}),
     ...(activeProfile.authScheme ? { OPENAI_AUTH_SCHEME: activeProfile.authScheme } : {}),
     ...(activeProfile.authHeaderValue ? { OPENAI_AUTH_HEADER_VALUE: activeProfile.authHeaderValue } : {}),
     ...(activeProfile.maxContextLength
       ? {
-          CLAUDE_CODE_OPENAI_CONTEXT_WINDOWS: JSON.stringify({
-            [getPrimaryModel(activeProfile.model)]: activeProfile.maxContextLength,
-          }),
+          OPENCLAUDE_OPENAI_CONTEXT_WINDOWS: serializeProfileContextWindows(
+            activeProfile.model,
+            activeProfile.maxContextLength,
+          ),
         }
       : {}),
   }
 
-  if (activeProfile.apiKey) {
+  if (isAimlapiProfile) {
+    env.OPENCLAUDE_PROVIDER_ROUTE_ID = 'aimlapi'
+  }
+  if (activeProfileRouteId === 'ollama') {
+    env.OPENCLAUDE_PROVIDER_ROUTE_ID = 'ollama'
+  }
+  if (activeProfileRouteId === 'rapid-mlx' || activeProfileRouteId === 'cline') {
+    env.OPENCLAUDE_PROVIDER_ROUTE_ID = activeProfileRouteId
+  }
+  // Preserve ApiSmart identity on retargeted/proxy startup envs so relaunch
+  // withholding can refuse ambient dedicated credentials. Canonical profiles
+  // already stamp this via buildApismartProfileEnv.
+  if (activeProfileRouteId === 'apismart') {
+    env.OPENCLAUDE_PROVIDER_ROUTE_ID = 'apismart'
+  }
+  // Preserve Concentrate identity for retargeted profiles too, so a later
+  // launch can apply the same dedicated-credential boundary.
+  if (activeProfileRouteId === 'concentrate') {
+    env.OPENCLAUDE_PROVIDER_ROUTE_ID = 'concentrate'
+  }
+  if (activeProfileRouteId === 'api-route') {
+    env.OPENCLAUDE_PROVIDER_ROUTE_ID = 'api-route'
+  }
+  if (activeProfileRouteId === 'llmtr') {
+    env.OPENCLAUDE_PROVIDER_ROUTE_ID = 'llmtr'
+  }
+  if (activeProfileRouteId === 'merge-gateway') {
+    env.OPENCLAUDE_PROVIDER_ROUTE_ID = 'merge-gateway'
+  }
+  if (activeProfileRouteId === 'commandcode') {
+    env.OPENCLAUDE_PROVIDER_ROUTE_ID = 'commandcode'
+  }
+  if (
+    activeProfile.apiKey &&
+    !withholdRetargetedApismartCredential &&
+    !withholdRetargetedConcentrateCredential &&
+    !withholdRetargetedApiRouteCredential &&
+    !withholdRetargetedLlmtrCredential &&
+    !withholdRetargetedMergeGatewayCredential &&
+    !withholdRetargetedCommandcodeCredential
+  ) {
     env.OPENAI_API_KEY = activeProfile.apiKey
+    // Host-detected dedicated keys (xai, minimax, venice, mimo) from the shared
+    // mapping — this adds the previously-absent MiniMax mirror and replaces the
+    // MiMo substring match with the exact-host predicate.
+    Object.assign(
+      env,
+      getHostDedicatedCredentialEnv(activeProfile.baseUrl, activeProfile.apiKey),
+    )
     if (activeProfile.baseUrl?.toLowerCase().includes('bankr')) {
       env.BNKR_API_KEY = activeProfile.apiKey
     }
-    if (isXaiBaseUrl(activeProfile.baseUrl)) {
-      env.XAI_API_KEY = activeProfile.apiKey
-    }
-    if (activeProfile.baseUrl?.toLowerCase().includes('api.venice.ai')) {
-      env.VENICE_API_KEY = activeProfile.apiKey
-    }
-    if (
-      activeProfile.baseUrl?.toLowerCase().includes('api.xiaomimimo.com') ||
-      activeProfile.baseUrl?.toLowerCase().includes('api.mimo-v2.com')
-    ) {
-      env.MIMO_API_KEY = activeProfile.apiKey
+    if (isAimlapiProfile) {
+      env.AIMLAPI_API_KEY = activeProfile.apiKey
     }
     if (activeProfile.baseUrl?.toLowerCase().includes('atlascloud')) {
       env.ATLAS_CLOUD_API_KEY = activeProfile.apiKey
+    }
+    if (isGmiCloudBaseUrl(activeProfile.baseUrl)) {
+      env.GMI_API_KEY = activeProfile.apiKey
+    }
+    if (isApismartProfile(activeProfile)) {
+      env.APISMART_API_KEY = activeProfile.apiKey
+    }
+    if (isConcentrateProfileFlag) {
+      env.CONCENTRATE_API_KEY = activeProfile.apiKey
+    }
+    if (isApiRouteProfileFlag) {
+      env.API_ROUTE_API_KEY = activeProfile.apiKey
+    }
+    if (isLlmtrProfileFlag) {
+      env.LLMTR_API_KEY = activeProfile.apiKey
+    }
+    if (isMergeGatewayProfileFlag) {
+      env.MERGE_GATEWAY_API_KEY = activeProfile.apiKey
+    }
+    if (isCommandcodeProfileFlag) {
+      env.CMD_API_KEY = activeProfile.apiKey
+    }
+    if (isClinePassProfile(activeProfile)) {
+      env.CLINE_API_KEY = activeProfile.apiKey
     }
     if (isNearaiBaseUrl(activeProfile.baseUrl)) {
       env.NEARAI_API_KEY = activeProfile.apiKey
     }
     if (isFireworksBaseUrl(activeProfile.baseUrl)) {
       env.FIREWORKS_API_KEY = activeProfile.apiKey
+    }
+    if (isLongcatBaseUrl(activeProfile.baseUrl)) {
+      env.LONGCAT_API_KEY = activeProfile.apiKey
+    }
+    // Cloudflare Workers AI authenticates over the generic OpenAI-compatible
+    // header, so mirror the saved key into CLOUDFLARE_API_TOKEN only when the
+    // endpoint is the real Workers AI route: api.cloudflare.com with the
+    // /client/v4/accounts/<id>/ai/v1 path over HTTPS (isCloudflareBaseUrl).
+    // Non-Workers api.cloudflare.com paths and the shared AI Gateway host
+    // (gateway.ai.cloudflare.com) are excluded — they proxy arbitrary
+    // providers (#1100 review).
+    if (isCloudflareBaseUrl(activeProfile.baseUrl)) {
+      env.CLOUDFLARE_API_TOKEN = activeProfile.apiKey
+    }
+  } else if (isApiRouteProfileFlag) {
+    const ambientApiRouteKey = sanitizeApiKey(process.env.API_ROUTE_API_KEY)
+    if (ambientApiRouteKey) {
+      env.OPENAI_API_KEY = ambientApiRouteKey
+      env.API_ROUTE_API_KEY = ambientApiRouteKey
     }
   } else {
     delete env.OPENAI_API_KEY
@@ -1236,9 +2315,10 @@ function buildStartupProfileFromActiveProfile(
         env: applySupportedProfileCustomHeaders(activeProfile, {
           ANTHROPIC_BASE_URL: activeProfile.baseUrl,
           ANTHROPIC_MODEL: getPrimaryModel(activeProfile.model),
-          ...(activeProfile.apiKey
-            ? { ANTHROPIC_API_KEY: activeProfile.apiKey }
-            : {}),
+          ...buildAnthropicCredentialEnv(
+            activeProfile.provider,
+            activeProfile.apiKey,
+          ),
         }),
       }
     case 'gemini': {
@@ -1304,6 +2384,9 @@ function buildStartupProfileFromActiveProfile(
         })),
       }
     case 'openai': {
+      if (activeProfile.provider === 'chatgpt-plan') {
+        return { profile: 'openai', env: buildChatGPTPlanProfileEnv(getPrimaryModel(activeProfile.model)) }
+      }
       if (route.gatewayId === 'nvidia-nim') {
         const env =
           buildNvidiaNimProfileEnv({
@@ -1369,6 +2452,45 @@ function buildStartupProfileFromActiveProfile(
           : null
       }
 
+      if (route.routeId === 'gmi-cloud') {
+        const env =
+          buildGmiCloudProfileEnv({
+            model: getPrimaryModel(activeProfile.model),
+            baseUrl: activeProfile.baseUrl,
+            apiKey: activeProfile.apiKey,
+            processEnv: process.env,
+          }) ?? null
+        return env
+          ? { profile: 'openai', env: applySupportedProfileCustomHeaders(activeProfile, env) }
+          : null
+      }
+
+      if (route.routeId === 'apismart' && isApismartProfile(activeProfile)) {
+        const env =
+          buildApismartProfileEnv({
+            model: getPrimaryModel(activeProfile.model),
+            baseUrl: activeProfile.baseUrl,
+            apiKey: activeProfile.apiKey,
+            processEnv: process.env,
+          }) ?? null
+        return env
+          ? { profile: 'openai', env: applySupportedProfileCustomHeaders(activeProfile, env) }
+          : null
+      }
+
+      if (route.routeId === 'concentrate' && isConcentrateProfile(activeProfile)) {
+        const env =
+          buildConcentrateProfileEnv({
+            model: getPrimaryModel(activeProfile.model),
+            baseUrl: activeProfile.baseUrl,
+            apiKey: activeProfile.apiKey,
+            processEnv: process.env,
+          }) ?? null
+        return env
+          ? { profile: 'openai', env: applySupportedProfileCustomHeaders(activeProfile, env) }
+          : null
+      }
+
       if (route.vendorId === 'nearai') {
         const env = buildOpenAICompatibleStartupEnv(activeProfile)
         return env ? { profile: 'openai', env } : null
@@ -1403,6 +2525,21 @@ function triggerStartupDiscoveryRefreshForProfile(
 ): void {
   const route = resolveProfileRoute(profile.provider)
   if (route.routeId === 'unknown-fallback') {
+    return
+  }
+  if (route.routeId === 'apismart' && !isApismartProfile(profile)) {
+    return
+  }
+  if (route.routeId === 'api-route' && !isApiRouteProfile(profile)) {
+    return
+  }
+  if (route.routeId === 'llmtr' && !isLlmtrProfile(profile)) {
+    return
+  }
+  if (route.routeId === 'merge-gateway' && !isMergeGatewayProfile(profile)) {
+    return
+  }
+  if (route.routeId === 'commandcode' && !isCommandcodeProfile(profile)) {
     return
   }
 
@@ -1457,6 +2594,16 @@ export function setActiveProviderProfile(
   return activeProfile
 }
 
+export async function disconnectChatGPTPlan(): Promise<boolean> {
+  const { logoutChatGPTPlan } = await import('../services/api/chatgptPlan.js')
+  const revoked = await logoutChatGPTPlan()
+  const profile = getProviderProfiles().find(item => item.provider === 'chatgpt-plan')
+  if (profile && !deleteProviderProfile(profile.id).removed) {
+    throw new Error('Signed out, but could not delete the ChatGPT plan profile.')
+  }
+  return revoked
+}
+
 export function deleteProviderProfile(profileId: string): {
   removed: boolean
   activeProfileId?: string
@@ -1464,6 +2611,7 @@ export function deleteProviderProfile(profileId: string): {
   let removed = false
   let deletedProfile: ProviderProfile | undefined
   let nextActiveProfile: ProviderProfile | undefined
+  let activeProfileWasDeleted = false
 
   saveGlobalConfig(current => {
     const currentProfiles = getProviderProfiles(current)
@@ -1478,13 +2626,19 @@ export function deleteProviderProfile(profileId: string): {
 
     const nextProfiles = currentProfiles.filter(profile => profile.id !== profileId)
     const currentActive = trimOrUndefined(current.activeProviderProfileId)
+    // The Anthropic sentinel survives deletion of any other profile — deleting
+    // an inactive saved profile must not knock a built-in-Anthropic user back
+    // onto profiles[0] (#1426).
     const activeWasDeleted =
-      !currentActive || currentActive === profileId ||
-      !nextProfiles.some(profile => profile.id === currentActive)
+      !currentActive ||
+      currentActive === profileId ||
+      (currentActive !== ANTHROPIC_DEFAULT_PROFILE_ID &&
+        !nextProfiles.some(profile => profile.id === currentActive))
+    activeProfileWasDeleted = activeWasDeleted
 
     const nextActiveId = activeWasDeleted ? nextProfiles[0]?.id : currentActive
 
-    if (nextActiveId) {
+    if (nextActiveId && nextActiveId !== ANTHROPIC_DEFAULT_PROFILE_ID) {
       nextActiveProfile =
         nextProfiles.find(profile => profile.id === nextActiveId) ?? nextProfiles[0]
     }
@@ -1515,14 +2669,16 @@ export function deleteProviderProfile(profileId: string): {
   })
 
   if (nextActiveProfile) {
-    applyProviderProfileToProcessEnv(nextActiveProfile)
-  } else if (
-    deletedProfile &&
-    isProcessEnvAlignedWithProfile(process.env, deletedProfile, {
-      includeApiKey: false,
-    })
-  ) {
-    clearProviderProfileEnvFromProcessEnv()
+    setActiveProviderProfile(nextActiveProfile.id)
+  } else if (deletedProfile && activeProfileWasDeleted) {
+    if (
+      isProcessEnvAlignedWithProfile(process.env, deletedProfile, {
+        includeApiKey: false,
+      })
+    ) {
+      clearProviderProfileEnvFromProcessEnv()
+    }
+    deleteProfileFile()
   }
 
   return {

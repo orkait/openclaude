@@ -22,6 +22,7 @@ export default defineGateway({
     // entered in the wizard.
     requiresAuth: false,
     authMode: 'none',
+    dedicatedCredentialsOnly: true,
     setupPrompt:
       'Sign in with the Cline app or CLI first, then set CLAUDE_CODE_USE_CLINE=1. No API key needed.',
   },
@@ -46,12 +47,6 @@ export default defineGateway({
     kind: 'credential-env',
     routing: {
       enablementEnvVar: 'CLAUDE_CODE_USE_CLINE',
-      // The /provider picker activates Cline by base URL (CLAUDE_CODE_USE_OPENAI
-      // + OPENAI_BASE_URL=api.cline.bot) without the flag, so match on the URL
-      // too - otherwise validation falls through to the OpenAI vendor, which
-      // demands an API key.
-      matchDefaultBaseUrl: true,
-      matchBaseUrlHosts: ['api.cline.bot'],
     },
     // Credentials live in ~/.cline/data/settings/providers.json, resolved and
     // refreshed at request time, so no env credential is required here.

@@ -30,7 +30,11 @@ import {
   isNonCustomOpusModel,
 } from 'src/utils/model/model.js'
 import { getModelStrings } from 'src/utils/model/modelStrings.js'
-import { getAPIProvider } from 'src/utils/model/providers.js'
+import { matchesModelIdAtBoundary } from 'src/utils/model/modelIdMatch.js'
+import {
+  getAPIProvider,
+  isFirstPartyAnthropicProvider,
+} from 'src/utils/model/providers.js'
 import { getIsNonInteractiveSession } from '../../bootstrap/state.js'
 import {
   API_PDF_MAX_PAGES,
@@ -39,6 +43,7 @@ import {
 import { isEnvTruthy } from '../../utils/envUtils.js'
 import { formatFileSize } from '../../utils/format.js'
 import { ImageResizeError } from '../../utils/imageResizer.js'
+import { RequestImageDimensionsError } from '../../utils/requestImageValidation.js'
 import { ImageSizeError } from '../../utils/imageValidation.js'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -62,7 +67,7 @@ export const API_ERROR_MESSAGE_PREFIX = 'API Error'
 
 function stripOpenAICompatibilityMetadata(message: string): string {
   return message
-    .replace(/\s*\[openai_category=[a-z_]+\]\s*/g, ' ')
+    .replace(/\s*\[openai_category=[a-z_]+(?:,host=[A-Za-z0-9.\-:]+)?\]\s*/g, ' ')
     .replace(/\s{2,}/g, ' ')
     .trim()
 }
@@ -122,6 +127,12 @@ function mapOpenAICompatibilityFailureToAssistantMessage(options: {
         error: 'rate_limit',
       })
 
+    case 'quota_exhausted':
+      return createAssistantAPIErrorMessage({
+        content: `${API_ERROR_MESSAGE_PREFIX}: Provider quota or usage allotment has run out. Please enable billing for your provider or switch provider via /provider.`,
+        error: 'rate_limit',
+      })
+
     case 'request_timeout':
       return createAssistantAPIErrorMessage({
         content: `${API_ERROR_MESSAGE_PREFIX}: Provider request timed out. Local models may be loading or overloaded; retry shortly or increase API_TIMEOUT_MS.`,
@@ -131,12 +142,26 @@ function mapOpenAICompatibilityFailureToAssistantMessage(options: {
     case 'context_overflow':
       return createAssistantAPIErrorMessage({
         content: `The conversation exceeded the provider context limit. ${compactHint}`,
+        apiError: 'context_overflow',
         error: 'invalid_request',
+        errorDetails: stripOpenAICompatibilityMetadata(options.rawMessage),
       })
 
     case 'tool_call_incompatible':
       return createAssistantAPIErrorMessage({
         content: `The selected provider/model rejected tool-calling payloads. Try ${switchCmd} to pick a tool-capable model or continue without tools.`,
+        error: 'invalid_request',
+      })
+
+    case 'tool_stream_unsupported':
+      return createAssistantAPIErrorMessage({
+        content: `The selected provider rejected the \`tool_stream\` parameter. Tool calls cannot be streamed on this provider. If this persists, switch models via ${switchCmd}.`,
+        error: 'invalid_request',
+      })
+
+    case 'stream_options_unsupported':
+      return createAssistantAPIErrorMessage({
+        content: 'The selected provider rejected the `stream_options` parameter and could not complete the compatibility fallback without usage reporting. Verify that the endpoint accepts ordinary streaming chat-completions requests.',
         error: 'invalid_request',
       })
 
@@ -196,14 +221,20 @@ export function isPromptTooLongMessage(msg: AssistantMessage): boolean {
  * message like "prompt is too long: 137500 tokens > 135000 maximum".
  * The raw string may be wrapped in SDK prefixes or JSON envelopes, or
  * have different casing (Vertex), so this is intentionally lenient.
+ * Also reads llama.cpp's "request (72881 tokens) exceeds the available context
+ * size (60000 tokens)".
  */
 export function parsePromptTooLongTokenCounts(rawMessage: string): {
   actualTokens: number | undefined
   limitTokens: number | undefined
 } {
-  const match = rawMessage.match(
-    /prompt is too long[^0-9]*(\d+)\s*tokens?\s*>\s*(\d+)/i,
-  )
+  const match =
+    rawMessage.match(
+      /prompt is too long[^0-9]*(\d+)\s*tokens?\s*>\s*(\d+)/i,
+    ) ??
+    rawMessage.match(
+      /request \((\d+) tokens\) exceeds the available context size \((\d+)/i,
+    )
   return {
     actualTokens: match ? parseInt(match[1]!, 10) : undefined,
     limitTokens: match ? parseInt(match[2]!, 10) : undefined,
@@ -219,7 +250,10 @@ export function parsePromptTooLongTokenCounts(rawMessage: string): {
 export function getPromptTooLongTokenGap(
   msg: AssistantMessage,
 ): number | undefined {
-  if (!isPromptTooLongMessage(msg) || !msg.errorDetails) {
+  if (
+    !msg.errorDetails ||
+    (msg.apiError !== 'context_overflow' && !isPromptTooLongMessage(msg))
+  ) {
     return undefined
   }
   const { actualTokens, limitTokens } = parsePromptTooLongTokenCounts(
@@ -365,7 +399,7 @@ export const CCR_AUTH_ERROR_MESSAGE =
   'Authentication error · This may be a temporary network issue, please try again'
 export const REPEATED_529_ERROR_MESSAGE = 'Repeated 529 Overloaded errors'
 export function getCustomOffSwitchMessage(): string {
-  return getAPIProvider() === 'firstParty'
+  return isFirstPartyAnthropicProvider()
     ? 'Opus is experiencing high load, please use /model to switch to Sonnet'
     : 'The API is experiencing high load, please try again shortly or use /model to switch models'
 }
@@ -428,6 +462,103 @@ export function getVisionNotSupportedErrorMessage(): string {
 export const OAUTH_ORG_NOT_ALLOWED_ERROR_MESSAGE =
   'Your account does not have access to OpenClaude. Please run /login.'
 
+// OpenCode Go subscription quota exhaustion. The opencode.ai gateway returns
+// 429 with one of these error types in the response body:
+//   - FreeUsageLimitError: free tier exhausted, upgrade required
+//   - GoUsageLimitError: paid Go subscription limit hit (rolling/weekly/monthly)
+// The `retry-after` header (seconds) indicates when the paid limit resets.
+// See https://github.com/anomalyco/opencode packages/opencode/src/session/retry.ts
+// for the canonical implementation we're mirroring.
+export const OPENCODE_GO_FREE_LIMIT_ERROR_MESSAGE =
+  'OpenCode Go free usage exhausted · Subscribe at https://opencode.ai/go'
+export const OPENCODE_GO_USAGE_LIMIT_ERROR_MESSAGE =
+  'OpenCode Go subscription limit reached · See https://opencode.ai/workspace/go'
+
+function getOpenCodeGoAssistantMessage(error: APIError): AssistantMessage | null {
+  const goLimit = parseOpenCodeGoLimitError(error)
+  if (!goLimit) return null
+
+  if (goLimit.kind === 'free') {
+    return createAssistantAPIErrorMessage({
+      content: OPENCODE_GO_FREE_LIMIT_ERROR_MESSAGE,
+      error: 'rate_limit',
+    })
+  }
+
+  const reset =
+    goLimit.retryAfterSeconds !== undefined
+      ? ` · Resets in ${formatResetDuration(goLimit.retryAfterSeconds)}`
+      : ''
+  const workspace =
+    goLimit.workspace && goLimit.workspace !== 'default'
+      ? ` · Workspace: ${goLimit.workspace}`
+      : ''
+  const limit = goLimit.limitName ? ` · Limit: ${goLimit.limitName}` : ''
+  return createAssistantAPIErrorMessage({
+    content: `${OPENCODE_GO_USAGE_LIMIT_ERROR_MESSAGE}${limit}${workspace}${reset}`,
+    error: 'rate_limit',
+  })
+}
+
+function parseOpenCodeGoLimitError(
+  error: APIError,
+): {
+  kind: 'free' | 'go'
+  limitName?: string
+  workspace?: string
+  retryAfterSeconds?: number
+} | null {
+  const requestUrl = error.headers?.get?.('x-opencode-request-url')
+  let isOpencodeGo = false
+  if (typeof requestUrl === 'string') {
+    isOpencodeGo = requestUrl.includes('opencode.ai/zen/go')
+  } else {
+    isOpencodeGo = (process.env.OPENAI_BASE_URL ?? '').includes('opencode.ai/zen/go')
+  }
+  if (!isOpencodeGo) return null
+
+  const body = error.message ?? ''
+  const retryAfter = error.headers?.get?.('retry-after')
+  const retryAfterSeconds = retryAfter ? Number(retryAfter) : undefined
+
+  if (body.includes('FreeUsageLimitError')) {
+    return { kind: 'free' }
+  }
+  if (body.includes('GoUsageLimitError')) {
+    const limitNameMatch = body.match(/"limitName"\s*:\s*"([^"]+)"/)
+    const workspaceMatch = body.match(/"workspace"\s*:\s*"([^"]+)"/)
+    return {
+      kind: 'go',
+      limitName: limitNameMatch?.[1],
+      workspace: workspaceMatch?.[1],
+      retryAfterSeconds:
+        typeof retryAfterSeconds === 'number' && !isNaN(retryAfterSeconds)
+          ? retryAfterSeconds
+          : undefined,
+    }
+  }
+  return null
+}
+
+// True when the error is an OpenCode Go subscription/free quota exhaustion
+// (429 with FreeUsageLimitError / GoUsageLimitError from the opencode.ai Go
+// gateway). Callers use this to keep the specific OpenCode Go assistant
+// message intact instead of clobbering it with the generic quota guard.
+export function isOpenCodeGoQuotaError(error: unknown): boolean {
+  return error instanceof APIError && parseOpenCodeGoLimitError(error) !== null
+}
+
+function formatResetDuration(seconds: number): string {
+  const days = Math.floor(seconds / 86400)
+  const hours = Math.floor((seconds % 86400) / 3600)
+  const minutes = Math.floor((seconds % 3600) / 60)
+  const parts: string[] = []
+  if (days > 0) parts.push(`${days}d`)
+  if (hours > 0) parts.push(`${hours}h`)
+  if (minutes > 0 && days === 0) parts.push(`${minutes}m`)
+  return parts.join(' ') || 'soon'
+}
+
 export function getTokenRevokedErrorMessage(): string {
   return getIsNonInteractiveSession()
     ? 'Your account does not have access to Claude. Please login again or contact your administrator.'
@@ -446,7 +577,7 @@ export function getOauthOrgNotAllowedErrorMessage(): string {
  * not via /login. Transient auth errors should suggest retrying, not logging in.
  */
 function isCCRMode(): boolean {
-  return isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)
+  return isEnvTruthy(process.env.OPENCLAUDE_REMOTE)
 }
 
 // Temp helper to log tool_use/tool_result mismatch errors
@@ -678,7 +809,9 @@ export function getAssistantMessageFromError(
   // but a generic message for SDK users (non-interactive mode)
   if (error instanceof ImageSizeError || error instanceof ImageResizeError) {
     return createAssistantAPIErrorMessage({
-      content: getImageTooLargeErrorMessage(),
+      content: error instanceof RequestImageDimensionsError
+        ? error.message
+        : getImageTooLargeErrorMessage(),
     })
   }
 
@@ -692,6 +825,15 @@ export function getAssistantMessageFromError(
         errorDetails: error.message,
       })
     }
+  }
+
+  // OpenCode Go subscription quota exhaustion (429 with FreeUsageLimitError
+  // or GoUsageLimitError in the body). Check this before generic
+  // OpenAI-compatible markers so shim-shaped quota errors keep the
+  // provider-specific subscribe/reset guidance.
+  if (error instanceof APIError) {
+    const goMessage = getOpenCodeGoAssistantMessage(error)
+    if (goMessage) return goMessage
   }
 
   // OpenAI-compatible transport and HTTP failures include structured category
@@ -1086,7 +1228,7 @@ export function getAssistantMessageFromError(
   if (
     error instanceof Error &&
     error.message.toLowerCase().includes('x-api-key') &&
-    getAPIProvider() === 'firstParty'
+    isFirstPartyAnthropicProvider()
   ) {
     // In CCR mode, auth is via JWTs - this is likely a transient network issue
     if (isCCRMode()) {
@@ -1152,14 +1294,16 @@ export function getAssistantMessageFromError(
       error: 'authentication_failed',
       content: getIsNonInteractiveSession()
         ? `Failed to authenticate. ${API_ERROR_MESSAGE_PREFIX}: Authentication failed (status ${error.status}). Check your API key configuration.`
-        : `Please run /login · ${API_ERROR_MESSAGE_PREFIX}: Authentication failed (status ${error.status}). Check your API key configuration.`,
+        : isFirstPartyAnthropicProvider()
+          ? `Please run /login · ${API_ERROR_MESSAGE_PREFIX}: Authentication failed (status ${error.status}). Check your API key configuration.`
+          : `${API_ERROR_MESSAGE_PREFIX}: Authentication failed (status ${error.status}). Check your provider credential configuration.`,
     })
   }
 
   // Bedrock errors like "403 You don't have access to the model with the specified model ID."
   // don't contain the actual model ID
   if (
-    isEnvTruthy(process.env.CLAUDE_CODE_USE_BEDROCK) &&
+    isEnvTruthy(process.env.OPENCLAUDE_USE_BEDROCK) &&
     error instanceof Error &&
     error.message.toLowerCase().includes('model id')
   ) {
@@ -1206,6 +1350,7 @@ export function getAssistantMessageFromError(
       : ' Press esc twice to go up a few messages, or run /compact to reduce context.'
     return createAssistantAPIErrorMessage({
       content: `The conversation has grown too large for the API to process.${rewindInstruction} Alternatively, start a new session with /new.`,
+      apiError: 'context_overflow',
       error: 'invalid_request',
       errorDetails: `Context overflow (500): ${error.message}`,
     })
@@ -1236,13 +1381,49 @@ export function getAssistantMessageFromError(
  * Returns a model name suggestion, or undefined if no suggestion is applicable.
  */
 function get3PModelFallbackSuggestion(model: string): string | undefined {
-  if (getAPIProvider() === 'firstParty') {
+  if (isFirstPartyAnthropicProvider()) {
     return undefined
   }
   // @[MODEL LAUNCH]: Add a fallback suggestion chain for the new model → previous version for 3P
   const m = model.toLowerCase()
   // Mirror the validation-time fallback chain in validateModel.ts so the error
   // path suggests the previous Opus for the recent models too.
+  if (
+    matchesModelIdAtBoundary(m, 'claude-fable-5-2') ||
+    matchesModelIdAtBoundary(m, 'claude_fable_5_2')
+  ) {
+    return getModelStrings().opus55
+  }
+  if (
+    matchesModelIdAtBoundary(m, 'claude-opus-5-5') ||
+    matchesModelIdAtBoundary(m, 'claude_opus_5_5')
+  ) {
+    return getModelStrings().opus5
+  }
+  if (
+    matchesModelIdAtBoundary(m, 'claude-opus-5') ||
+    matchesModelIdAtBoundary(m, 'claude_opus_5')
+  ) {
+    return getModelStrings().opus48
+  }
+  if (
+    matchesModelIdAtBoundary(m, 'claude-sonnet-5-5') ||
+    matchesModelIdAtBoundary(m, 'claude_sonnet_5_5')
+  ) {
+    return getModelStrings().sonnet5
+  }
+  if (
+    matchesModelIdAtBoundary(m, 'claude-sonnet-5') ||
+    matchesModelIdAtBoundary(m, 'claude_sonnet_5')
+  ) {
+    return getModelStrings().sonnet46
+  }
+  if (
+    matchesModelIdAtBoundary(m, 'claude-haiku-5-5') ||
+    matchesModelIdAtBoundary(m, 'claude_haiku_5_5')
+  ) {
+    return getModelStrings().haiku45
+  }
   if (m.includes('opus-4-8') || m.includes('opus_4_8')) {
     return getModelStrings().opus47
   }
@@ -1297,6 +1478,11 @@ export function classifyAPIError(error: unknown): string {
     error.message.includes(CUSTOM_OFF_SWITCH_MESSAGE)
   ) {
     return 'capacity_off_switch'
+  }
+
+  // OpenCode Go subscription quota exhaustion (distinct from generic 429)
+  if (error instanceof APIError && parseOpenCodeGoLimitError(error)) {
+    return 'opencode_go_quota_exhausted'
   }
 
   // Rate limiting
@@ -1440,7 +1626,7 @@ export function classifyAPIError(error: unknown): string {
 
   // Bedrock-specific errors
   if (
-    isEnvTruthy(process.env.CLAUDE_CODE_USE_BEDROCK) &&
+    isEnvTruthy(process.env.OPENCLAUDE_USE_BEDROCK) &&
     error instanceof Error &&
     error.message.toLowerCase().includes('model id')
   ) {
@@ -1475,7 +1661,10 @@ export function categorizeRetryableAPIError(
   ) {
     return 'rate_limit'
   }
-  if (error.status === 429) {
+  if (
+    error.status === 429 ||
+    (error.status === 403 && extractOpenAICategoryMarker(error.message ?? '') === 'rate_limited')
+  ) {
     return 'rate_limit'
   }
   if (error.status === 401 || error.status === 403) {
@@ -1498,7 +1687,7 @@ export function getErrorMessageIfRefusal(
   logEvent('tengu_refusal_api_response', {})
 
   const usagePolicyUrl =
-    getAPIProvider() === 'firstParty'
+    isFirstPartyAnthropicProvider()
       ? 'https://www.anthropic.com/legal/aup'
       : "your provider's acceptable use policy"
 

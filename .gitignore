@@ -9,7 +9,6 @@ web/*.tsbuildinfo
 auth.json
 .openclaude-profile.json
 .openclaude/
-reports/
 GEMINI.md
 CLAUDE.md
 package-lock.json
@@ -17,6 +16,8 @@ package-lock.json
 # Local git worktrees created by agent/developer tooling.
 /.worktrees/
 coverage/
+# Generated reports and local research notes.
+/reports/
 __pycache__/
 *.py[cod]
 .pytest_cache/

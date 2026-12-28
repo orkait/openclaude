@@ -14,8 +14,9 @@ import {
   formatDescriptionWithSource,
   getCommandName,
 } from 'src/commands.js'
-import { createStreamlinedTransformer } from 'src/utils/streamlinedTransform.js'
+import { resolveStreamlinedTransformer } from 'src/utils/streamlinedTransform.js'
 import { installStreamJsonStdoutGuard } from 'src/utils/streamJsonStdoutGuard.js'
+import { noteBackgroundSessionTerminationSignal } from 'src/utils/backgroundSessionTermination.js'
 import type { ToolPermissionContext } from 'src/Tool.js'
 import type { ThinkingConfig } from 'src/utils/thinking.js'
 import { assembleToolPool, filterToolsByDenyRules } from 'src/tools.js'
@@ -141,13 +142,21 @@ import { buildBridgeConnectUrl } from 'src/bridge/bridgeStatusUtil.js'
 import { extractInboundMessageFields } from 'src/bridge/inboundMessages.js'
 import { resolveAndPrepend } from 'src/bridge/inboundAttachments.js'
 import type { CanUseToolFn } from 'src/hooks/useCanUseTool.js'
-import { hasPermissionsToUseTool } from 'src/utils/permissions/permissions.js'
+import {
+  enforceForcedAllowWriteBoundary,
+  hasPermissionsToUseTool,
+  resolvePermissionPromptSuppression,
+} from 'src/utils/permissions/permissions.js'
 import { safeParseJSON } from 'src/utils/json.js'
 import {
   outputSchema as permissionToolOutputSchema,
   permissionPromptToolResultToPermissionDecision,
 } from 'src/utils/permissions/PermissionPromptToolResultSchema.js'
 import { createAbortController } from 'src/utils/abortController.js'
+import {
+  registerInterruptionController,
+  requestAbort,
+} from 'src/utils/interruptionTrace.js'
 import { createCombinedAbortSignal } from 'src/utils/combinedAbortSignal.js'
 import {
   generateSessionTitle,
@@ -224,6 +233,7 @@ import {
   connectToServer,
   clearServerCache,
   fetchToolsForClient,
+  getMcpResourceTools,
   areMcpConfigsEqual,
   reconnectMcpServerImpl,
 } from 'src/services/mcp/client.js'
@@ -270,11 +280,16 @@ import {
 } from 'src/services/claudeAiLimits.js'
 import {
   getDefaultMainLoopModel,
+  getDefaultMainLoopModelSetting,
   getMainLoopModel,
+  getUserSpecifiedModelSetting,
   modelDisplayString,
   parseUserSpecifiedModel,
 } from 'src/utils/model/model.js'
-import { getModelOptions } from 'src/utils/model/modelOptions.js'
+import {
+  getModelOptions,
+  type ModelOption,
+} from 'src/utils/model/modelOptions.js'
 import {
   modelSupportsEffort,
   getAvailableEffortLevels,
@@ -323,11 +338,12 @@ import {
 import {
   startQueryProfile,
   logQueryProfileReport,
+  clearQueryProfile,
 } from 'src/utils/queryProfiler.js'
 import { asSessionId } from 'src/types/ids.js'
 import { jsonStringify } from '../utils/slowOperations.js'
 import { skillChangeDetector } from '../utils/skills/skillChangeDetector.js'
-import { getCommands, clearCommandsCache } from '../commands.js'
+import { getCommands, clearCommandMemoizationCaches } from '../commands.js'
 import {
   isBareMode,
   isEnvTruthy,
@@ -344,6 +360,7 @@ import {
   type HeadlessHeartbeatEvent,
   type HeadlessHeartbeatState,
 } from './headlessHeartbeat.js'
+import { abortPrintModeControlRequest } from './printInterruption.js'
 import {
   isTeamLead,
   hasActiveInProcessTeammates,
@@ -359,6 +376,12 @@ import { removeTeammateFromTeamFile } from '../utils/swarm/teamHelpers.js'
 import { unassignTeammateTasks } from '../utils/tasks.js'
 import { getRunningTasks } from '../utils/task/framework.js'
 import { isBackgroundTask } from '../tasks/types.js'
+import { killTask as killShellTask } from '../tasks/LocalShellTask/killShellTasks.js'
+import {
+  getPrintBackgroundShellWaitMs,
+  onlyShellTasks,
+  ShellOnlyWaitTracker,
+} from './printBackgroundShells.js'
 import { stopTask } from '../tasks/stopTask.js'
 import { drainSdkEvents } from '../utils/sdkEventQueue.js'
 import { initializeGrowthBook } from '../services/analytics/growthbook.js'
@@ -382,6 +405,23 @@ const extractMemoriesModule = feature('EXTRACT_MEMORIES')
   ? (require('../services/extractMemories/extractMemories.js') as typeof import('../services/extractMemories/extractMemories.js'))
   : null
 /* eslint-enable @typescript-eslint/no-require-imports */
+
+/**
+ * Select the model options that are safe to expose through the SDK `models`
+ * response. `getModelOptions()` also returns inactive-provider-profile entries
+ * whose `value` is an encoded `__switch_profile__:<id>:<model>` string (issue
+ * #1119). Those are UI-only affordances for the interactive `/model` switcher —
+ * they are not real, selectable model ids — so they must never reach SDK
+ * consumers. Exported so the exclusion is unit-testable.
+ *
+ * Filter on the explicit `switchToProfileId` marker rather than the encoded
+ * `value` prefix: a legitimate custom model id that happens to start with
+ * `__switch_profile__:` must still reach SDK consumers, and only the synthesized
+ * profile-switch options carry `switchToProfileId`.
+ */
+export function selectSdkModelOptions(options: ModelOption[]): ModelOption[] {
+  return options.filter(option => option.switchToProfileId === undefined)
+}
 
 const SHUTDOWN_TEAM_PROMPT = `<system-reminder>
 You are running in non-interactive mode and cannot return a response to the user until your team is shut down.
@@ -502,7 +542,7 @@ export async function runHeadless(
 ): Promise<void> {
   if (
     process.env.USER_TYPE === 'ant' &&
-    isEnvTruthy(process.env.CLAUDE_CODE_EXIT_AFTER_FIRST_RENDER)
+    isEnvTruthy(process.env.OPENCLAUDE_EXIT_AFTER_FIRST_RENDER)
   ) {
     process.stderr.write(
       `\nStartup time: ${Math.round(process.uptime() * 1000)}ms\n`,
@@ -518,7 +558,7 @@ export async function runHeadless(
   // enabledPlugins.
   if (
     feature('DOWNLOAD_USER_SETTINGS') &&
-    (isEnvTruthy(process.env.CLAUDE_CODE_REMOTE) || getIsRemoteMode())
+    (isEnvTruthy(process.env.OPENCLAUDE_REMOTE) || getIsRemoteMode())
   ) {
     void downloadUserSettings()
   }
@@ -528,6 +568,10 @@ export async function runHeadless(
   // managed-settings / policy updates) are fully applied.
   settingsChangeDetector.subscribe(source => {
     applySettingsChange(source, setAppState)
+    // A narrower availableModels must also apply to a model chosen earlier.
+    if (getAppState().mainLoopModelForSession !== null) {
+      syncSessionModel(setAppState)
+    }
 
     // In headless mode, also sync the denormalized fastMode field from
     // settings. The TUI manages fastMode via the UI so it skips this.
@@ -542,13 +586,13 @@ export async function runHeadless(
 
   // Proactive activation is now handled in main.tsx before getTools() so
   // SleepTool passes isEnabled() filtering. This fallback covers the case
-  // where CLAUDE_CODE_PROACTIVE is set but main.tsx's check didn't fire
+  // where OPENCLAUDE_PROACTIVE is set but main.tsx's check didn't fire
   // (e.g. env was injected by the SDK transport after argv parsing).
   if (
     (feature('PROACTIVE') || feature('KAIROS')) &&
     proactiveModule &&
     !proactiveModule.isProactiveActive() &&
-    isEnvTruthy(process.env.CLAUDE_CODE_PROACTIVE)
+    isEnvTruthy(process.env.OPENCLAUDE_PROACTIVE)
   ) {
     proactiveModule.activateProactive('command')
   }
@@ -925,14 +969,11 @@ export async function runHeadless(
   const needsFullArray = options.outputFormat === 'json' && options.verbose
   const messages: SDKMessage[] = []
   let lastMessage: SDKMessage | undefined
-  // Streamlined mode transforms messages when CLAUDE_CODE_STREAMLINED_OUTPUT=true and using stream-json
+  // Streamlined mode transforms messages when OPENCLAUDE_STREAMLINED_OUTPUT=true and using stream-json
   // Build flag gates this out of external builds; env var is the runtime opt-in for ant builds
-  const transformToStreamlined =
-    feature('STREAMLINED_OUTPUT') &&
-    isEnvTruthy(process.env.CLAUDE_CODE_STREAMLINED_OUTPUT) &&
-    options.outputFormat === 'stream-json'
-      ? createStreamlinedTransformer()
-      : null
+  const transformToStreamlined = resolveStreamlinedTransformer(
+    options.outputFormat,
+  )
 
   headlessProfilerCheckpoint('before_runHeadlessStreaming')
   streamJsonDrainStarted = true
@@ -1092,7 +1133,9 @@ export function createHeadlessHeartbeatStructuredEmitter(
 ): (message: HeadlessHeartbeatEvent) => void | Promise<void> {
   return message => {
     if (!hasDrainStarted()) {
-      return
+      // Before drain starts, write directly so startup signals in
+      // stream-json mode are not silently dropped.
+      return structuredIO.write(message)
     }
     structuredIO.outbound.enqueue(message)
   }
@@ -1181,6 +1224,14 @@ function runHeadlessStreaming(
   let shutdownPromptInjected = false
   let heldBackResult: StdoutMessage | null = null
   let abortController: AbortController | undefined
+  const abortActiveQuery = (source: string, reason: unknown): void => {
+    if (!abortController || abortController.signal.aborted) return
+    requestAbort(abortController, reason, {
+      source,
+      subsystem: 'print_mode',
+      controllerRole: 'query-root',
+    })
+  }
   // Same queue sendRequest() enqueues to — one FIFO for everything.
   const output = structuredIO.outbound
 
@@ -1188,11 +1239,10 @@ function runHeadlessStreaming(
   // gracefulShutdown persists session state and flushes analytics, with a
   // failsafe timer that force-exits if cleanup hangs.
   const sigintHandler = () => {
+    noteBackgroundSessionTerminationSignal('SIGINT')
     logForDiagnosticsNoPII('info', 'shutdown_signal', { signal: 'SIGINT' })
     options.heartbeat?.setPhase('shutting_down')
-    if (abortController && !abortController.signal.aborted) {
-      abortController.abort('interrupt')
-    }
+    abortActiveQuery('print_sigint', 'interrupt')
     void gracefulShutdown(0)
   }
   process.on('SIGINT', sigintHandler)
@@ -1334,7 +1384,7 @@ function runHeadlessStreaming(
   // Auto-resume interrupted turns on restart so CC continues from where it
   // left off without requiring the SDK to re-send the prompt.
   const resumeInterruptedTurnEnv =
-    process.env.CLAUDE_CODE_RESUME_INTERRUPTED_TURN
+    process.env.OPENCLAUDE_RESUME_INTERRUPTED_TURN
   if (
     turnInterruptionState &&
     turnInterruptionState.kind !== 'none' &&
@@ -1356,7 +1406,7 @@ function runHeadlessStreaming(
     })
   }
 
-  const modelOptions = getModelOptions()
+  const modelOptions = selectSdkModelOptions(getModelOptions())
   const modelInfos: ModelInfo[] = modelOptions.map((option): ModelInfo => {
     const modelId = option.value === null ? 'default' : option.value
     const resolvedModel =
@@ -1381,6 +1431,13 @@ function runHeadlessStreaming(
     }
   })
   let activeUserSpecifiedModel = options.userSpecifiedModel
+
+  function setSessionModelOverride(
+    model: Parameters<typeof setMainLoopModelOverride>[0],
+  ): void {
+    setMainLoopModelOverride(model)
+    syncSessionModel(setAppState)
+  }
 
   function injectModelSwitchBreadcrumbs(
     modelArg: string,
@@ -1637,7 +1694,12 @@ function runHeadlessStreaming(
   const buildAllTools = (appState: AppState): Tools => {
     const assembledTools = assembleToolPool(
       appState.toolPermissionContext,
-      appState.mcp.tools,
+      [
+        ...appState.mcp.tools,
+        // Dynamic servers are mirrored in AppState (including toggles).
+        // SDK clients are kept separately. Neither goes through prefetch.
+        ...getMcpResourceTools([...appState.mcp.clients, ...sdkClients]),
+      ],
     )
     let allTools = uniqBy(
       mergeAndFilterTools(
@@ -1871,7 +1933,7 @@ function runHeadlessStreaming(
       // its promise so this awaits the same in-flight request.
       await Promise.all([
         feature('DOWNLOAD_USER_SETTINGS') &&
-        (isEnvTruthy(process.env.CLAUDE_CODE_REMOTE) || getIsRemoteMode())
+        (isEnvTruthy(process.env.OPENCLAUDE_REMOTE) || getIsRemoteMode())
           ? withDiagnosticsTiming('headless_user_settings_download', () =>
               downloadUserSettings(),
             )
@@ -1893,13 +1955,13 @@ function runHeadlessStreaming(
 
   // Background plugin installation for all headless users
   // Installs marketplaces from extraKnownMarketplaces and missing enabled plugins
-  // CLAUDE_CODE_SYNC_PLUGIN_INSTALL=true: resolved in run() before the first
+  // OPENCLAUDE_SYNC_PLUGIN_INSTALL=true: resolved in run() before the first
   // query so plugins are guaranteed available on the first ask().
   let pluginInstallPromise: Promise<void> | null = null
   // --bare / SIMPLE: skip plugin install. Scripted calls don't add plugins
   // mid-session; the next interactive run reconciles.
   if (!isBareMode()) {
-    if (isEnvTruthy(process.env.CLAUDE_CODE_SYNC_PLUGIN_INSTALL)) {
+    if (isEnvTruthy(process.env.OPENCLAUDE_SYNC_PLUGIN_INSTALL)) {
       pluginInstallPromise = installPluginsAndApplyMcpInBackground()
     } else {
       void installPluginsAndApplyMcpInBackground()
@@ -1908,13 +1970,14 @@ function runHeadlessStreaming(
 
   // Idle timeout management
   const idleTimeout = createIdleTimeoutManager(() => !running)
+  const shellOnlyWait = new ShellOnlyWaitTracker(getPrintBackgroundShellWaitMs())
 
   // Mutable commands and agents for hot reloading
   let currentCommands = commands
   let currentAgents = agents
 
   // Clear all plugin-related caches, reload commands/agents/hooks.
-  // Called after CLAUDE_CODE_SYNC_PLUGIN_INSTALL completes (before first query)
+  // Called after OPENCLAUDE_SYNC_PLUGIN_INSTALL completes (before first query)
   // and after non-sync background install finishes.
   // refreshActivePlugins calls clearAllCaches() which is required because
   // loadAllPlugins() may have run during main.tsx startup BEFORE managed
@@ -1985,7 +2048,8 @@ function runHeadlessStreaming(
 
   // Subscribe to skill changes for hot reloading
   const unsubscribeSkillChanges = skillChangeDetector.subscribe(() => {
-    clearCommandsCache()
+    // Preserve newly activated skills; the detector owns source invalidation.
+    clearCommandMemoizationCaches()
     void getCommands(cwd()).then(newCommands => {
       currentCommands = newCommands
     })
@@ -2021,7 +2085,7 @@ function runHeadlessStreaming(
   // Abort the current operation when a 'now' priority message arrives.
   subscribeToCommandQueue(() => {
     if (abortController && getCommandsByMaxPriority('now').length > 0) {
-      abortController.abort('interrupt')
+      abortActiveQuery('priority_now', 'interrupt')
     }
   })
 
@@ -2042,14 +2106,14 @@ function runHeadlessStreaming(
     await updateSdkMcp()
     headlessProfilerCheckpoint('after_updateSdkMcp')
 
-    // Resolve deferred plugin installation (CLAUDE_CODE_SYNC_PLUGIN_INSTALL).
+    // Resolve deferred plugin installation (OPENCLAUDE_SYNC_PLUGIN_INSTALL).
     // The promise was started eagerly so installation overlaps with other init.
     // Awaiting here guarantees plugins are available before the first ask().
-    // If CLAUDE_CODE_SYNC_PLUGIN_INSTALL_TIMEOUT_MS is set, races against that
+    // If OPENCLAUDE_SYNC_PLUGIN_INSTALL_TIMEOUT_MS is set, races against that
     // deadline and proceeds without plugins on timeout (logging an error).
     if (pluginInstallPromise) {
       const timeoutMs = parseInt(
-        process.env.CLAUDE_CODE_SYNC_PLUGIN_INSTALL_TIMEOUT_MS || '',
+        process.env.OPENCLAUDE_SYNC_PLUGIN_INSTALL_TIMEOUT_MS || '',
         10,
       )
       if (timeoutMs > 0) {
@@ -2058,7 +2122,7 @@ function runHeadlessStreaming(
         if (result === 'timeout') {
           logError(
             new Error(
-              `CLAUDE_CODE_SYNC_PLUGIN_INSTALL: plugin installation timed out after ${timeoutMs}ms`,
+              `OPENCLAUDE_SYNC_PLUGIN_INSTALL: plugin installation timed out after ${timeoutMs}ms`,
             ),
           )
           logEvent('tengu_sync_plugin_install_timeout', {
@@ -2097,6 +2161,8 @@ function runHeadlessStreaming(
       // into a single follow-up turn instead of N separate turns.
       const drainCommandQueue = async () => {
         while ((command = dequeue(isMainThread))) {
+          // The queue may be empty again by the next background-task poll.
+          shellOnlyWait.reset()
           if (
             command.mode !== 'prompt' &&
             command.mode !== 'orphaned-permission' &&
@@ -2295,6 +2361,10 @@ function runHeadlessStreaming(
           }
 
           abortController = createAbortController()
+          registerInterruptionController(abortController, {
+            subsystem: 'print_mode',
+            controllerRole: 'query-root',
+          })
           const turnStartTime = feature('FILE_PERSISTENCE')
             ? Date.now()
             : undefined
@@ -2439,7 +2509,7 @@ function runHeadlessStreaming(
           // Generate and emit prompt suggestion for SDK consumers
           if (
             options.promptSuggestions &&
-            !isEnvDefinedFalsy(process.env.CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION)
+            !isEnvDefinedFalsy(process.env.OPENCLAUDE_ENABLE_PROMPT_SUGGESTION)
           ) {
             // TS narrows suggestionState to never in the while loop body;
             // cast via unknown to reset narrowing.
@@ -2555,10 +2625,39 @@ function runHeadlessStreaming(
         waitingForAgents = false
         {
           const state = getAppState()
-          const hasRunningBg = getRunningTasks(state).some(
+          const runningBg = getRunningTasks(state).filter(
             t => isBackgroundTask(t) && t.type !== 'in_process_teammate',
           )
+          let hasRunningBg = runningBg.length > 0
           const hasMainThreadQueued = peek(isMainThread) !== undefined
+          // With input closed, only background shells left (a dev server,
+          // a watcher) and nothing queued, nothing can end this wait but
+          // the shells themselves. Bound it, then stop them and exit.
+          if (
+            shellOnlyWait.shouldStopShells(
+              inputClosed &&
+                !hasMainThreadQueued &&
+                onlyShellTasks(runningBg) &&
+                !hasWorkingInProcessTeammates(state),
+            )
+          ) {
+            // killTask resolves once each shell's process tree has been
+            // signalled (bounded by the killProcessTree stall deadline) —
+            // let the kills reach the shells' children (the server itself)
+            // before this process exits and orphans them.
+            const settling = runningBg.map(t => killShellTask(t.id, setAppState))
+            await Promise.race([
+              Promise.all(settling),
+              sleep(3000),
+            ])
+            logForDiagnosticsNoPII('info', 'print_background_shells_stopped', {
+              count: runningBg.length,
+            })
+            process.stderr.write(
+              `Stopped ${runningBg.length} background shell task(s) still running after the final result (set OPENCLAUDE_PRINT_BACKGROUND_SHELL_WAIT_MS to change the wait).\n`,
+            )
+            hasRunningBg = false
+          }
           if (hasRunningBg || hasMainThreadQueued) {
             waitingForAgents = true
             if (!hasMainThreadQueued) {
@@ -2622,6 +2721,7 @@ function runHeadlessStreaming(
     } finally {
       runPhase = 'finally_flush'
       options.heartbeat?.setPhase('flushing')
+      clearQueryProfile()
       // Flush pending internal events before going idle
       await structuredIO.flushInternalEvents()
       runPhase = 'finally_post_flush'
@@ -3005,10 +3105,12 @@ function runHeadlessStreaming(
               },
             }))
           }
-          if (abortController) {
-            abortController.abort('interrupt')
-          }
-          suggestionState.abortController?.abort()
+          abortPrintModeControlRequest(
+            abortController,
+            suggestionState.abortController,
+            'sdk_control_interrupt',
+            'interrupt',
+          )
           suggestionState.abortController = null
           suggestionState.lastEmitted = null
           suggestionState.pendingSuggestion = null
@@ -3017,10 +3119,12 @@ function runHeadlessStreaming(
           logForDebugging(
             `[print.ts] end_session received, reason=${message.request.reason ?? 'unspecified'}`,
           )
-          if (abortController) {
-            abortController.abort()
-          }
-          suggestionState.abortController?.abort()
+          abortPrintModeControlRequest(
+            abortController,
+            suggestionState.abortController,
+            'sdk_end_session',
+            undefined,
+          )
           suggestionState.abortController = null
           suggestionState.lastEmitted = null
           suggestionState.pendingSuggestion = null
@@ -3055,6 +3159,7 @@ function runHeadlessStreaming(
             options,
             agents,
             getAppState,
+            setSessionModelOverride,
           )
 
           // Enable prompt suggestions in AppState when SDK consumer opts in.
@@ -3104,7 +3209,7 @@ function runHeadlessStreaming(
               ? getDefaultMainLoopModel()
               : requestedModel
           activeUserSpecifiedModel = model
-          setMainLoopModelOverride(model)
+          setSessionModelOverride(model)
           notifySessionMetadataChanged({ model })
           injectModelSwitchBreadcrumbs(requestedModel, model)
 
@@ -3233,7 +3338,7 @@ function runHeadlessStreaming(
           try {
             if (
               feature('DOWNLOAD_USER_SETTINGS') &&
-              (isEnvTruthy(process.env.CLAUDE_CODE_REMOTE) || getIsRemoteMode())
+              (isEnvTruthy(process.env.OPENCLAUDE_REMOTE) || getIsRemoteMode())
             ) {
               // Re-pull user settings so enabledPlugins pushed from the
               // user's local CLI take effect before the cache sweep.
@@ -3903,9 +4008,9 @@ function runHeadlessStreaming(
           // change is silently ignored (matching set_model at :2811).
           if ('model' in incoming) {
             if (incoming.model != null) {
-              setMainLoopModelOverride(String(incoming.model))
+              setSessionModelOverride(String(incoming.model))
             } else {
-              setMainLoopModelOverride(undefined)
+              setSessionModelOverride(undefined)
             }
           }
 
@@ -4103,13 +4208,13 @@ function runHeadlessStreaming(
                     structuredIO.injectControlResponse(response)
                   },
                   onInterrupt() {
-                    abortController?.abort('interrupt')
+                    abortActiveQuery('bridge_interrupt', 'interrupt')
                   },
                   onSetModel(model) {
                     const resolved =
                       model === 'default' ? getDefaultMainLoopModel() : model
                     activeUserSpecifiedModel = resolved
-                    setMainLoopModelOverride(resolved)
+                    setSessionModelOverride(resolved)
                   },
                   onSetMaxThinkingTokens(maxTokens) {
                     if (maxTokens === null) {
@@ -4328,16 +4433,23 @@ export function createCanUseToolWithPermissionPrompt(
     const shouldBypassForcedAsk =
       forceDecision?.behavior === 'ask' &&
       toolUseContext.getAppState().toolPermissionContext.mode === 'fullAccess'
-    const mainPermissionResult =
+    const decision =
       forceDecision !== undefined && !shouldBypassForcedAsk
-        ? forceDecision
+        ? enforceForcedAllowWriteBoundary(tool, input, toolUseContext, forceDecision)
         : await hasPermissionsToUseTool(
-        tool,
-        input,
-        toolUseContext,
-        assistantMessage,
-        toolUseId,
-      )
+            tool,
+            input,
+            toolUseContext,
+            assistantMessage,
+            toolUseId,
+          )
+    const mainPermissionResult = await resolvePermissionPromptSuppression(
+      tool,
+      input,
+      toolUseContext,
+      toolUseId,
+      decision,
+    )
 
     // If the tool is allowed or denied, return the result
     if (
@@ -4422,13 +4534,14 @@ export function createCanUseToolWithPermissionPrompt(
         'Permission prompt tool returned an invalid result. Expected a single text block param with type="text" and a string text value.',
       )
     }
-    return permissionPromptToolResultToPermissionDecision(
+    return await permissionPromptToolResultToPermissionDecision(
       permissionToolOutputSchema().parse(
         safeParseJSON(permissionToolResultBlockParam.content[0].text),
       ),
-      permissionPromptTool,
+      tool,
       input,
       toolUseContext,
+      permissionPromptTool.name,
     )
   }
   return canUseTool
@@ -4457,14 +4570,22 @@ export function getCanUseToolFn(
       const shouldBypassForcedAsk =
         forceDecision?.behavior === 'ask' &&
         toolUseContext.getAppState().toolPermissionContext.mode === 'fullAccess'
-      return forceDecision !== undefined && !shouldBypassForcedAsk
-        ? forceDecision
-        : await hasPermissionsToUseTool(
+      const decision =
+        forceDecision !== undefined && !shouldBypassForcedAsk
+          ? enforceForcedAllowWriteBoundary(tool, input, toolUseContext, forceDecision)
+          : await hasPermissionsToUseTool(
+              tool,
+              input,
+              toolUseContext,
+              assistantMessage,
+              toolUseId,
+            )
+      return resolvePermissionPromptSuppression(
         tool,
         input,
         toolUseContext,
-        assistantMessage,
         toolUseId,
+        decision,
       )
     }
   }
@@ -4510,6 +4631,17 @@ export function getCanUseToolFn(
   }
 }
 
+// The query loop reads the model from the app state, so the override alone does
+// not change it. mainLoopModelForSession, unlike mainLoopModel, is not saved to
+// the user settings.
+function syncSessionModel(
+  setAppState: (f: (prev: AppState) => AppState) => void,
+): void {
+  const mainLoopModelForSession =
+    getUserSpecifiedModelSetting() ?? getDefaultMainLoopModelSetting()
+  setAppState(prev => ({ ...prev, mainLoopModelForSession }))
+}
+
 async function handleInitializeRequest(
   request: SDKControlInitializeRequest,
   requestId: string,
@@ -4528,6 +4660,7 @@ async function handleInitializeRequest(
   },
   agents: AgentDefinition[],
   getAppState: () => AppState,
+  setSessionModelOverride: (model: string) => void,
 ): Promise<void> {
   if (initialized) {
     output.enqueue({
@@ -4587,7 +4720,7 @@ async function handleInitializeRequest(
         mainThreadAgent.model !== 'inherit'
       ) {
         const agentModel = parseUserSpecifiedModel(mainThreadAgent.model)
-        setMainLoopModelOverride(agentModel)
+        setSessionModelOverride(agentModel)
       }
 
       // SDK-defined agents arrive via init, so main.tsx's lookup missed them.
@@ -4980,7 +5113,7 @@ function reregisterChannelHandlerAfterReconnect(
   )
   if (gate.action !== 'register') return
 
-  const entry = findChannelEntry(connection.name, getAllowedChannels())
+  const entry = findChannelEntry(connection.name, getAllowedChannels(), connection.config.pluginSource)
   const pluginId =
     entry?.kind === 'plugin'
       ? (`${entry.name}@${entry.marketplace}` as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS)
@@ -5247,7 +5380,7 @@ async function loadInitialMessages(
         }
 
         // Hydrate local transcript from remote before loading
-        if (isEnvTruthy(process.env.CLAUDE_CODE_USE_CCR_V2)) {
+        if (isEnvTruthy(process.env.OPENCLAUDE_USE_CCR_V2)) {
           // Await restore alongside hydration so SSE catchup lands on
           // restored state, not a fresh default.
           const [, metadata] = await Promise.all([
@@ -5306,7 +5439,7 @@ async function loadInitialMessages(
         // For URL-based or CCR v2 resume, start with empty session (it was hydrated but empty)
         if (
           parsedSessionId?.isUrl ||
-          isEnvTruthy(process.env.CLAUDE_CODE_USE_CCR_V2)
+          isEnvTruthy(process.env.OPENCLAUDE_USE_CCR_V2)
         ) {
           // Execute SessionStart hooks for startup since we're starting a new session
           return {
@@ -5339,7 +5472,7 @@ async function loadInitialMessages(
           return { messages: [] }
         }
 
-        result.messages = index >= 0 ? result.messages.slice(0, index + 1) : []
+        result.messages = result.messages.slice(0, index + 1)
       }
 
       // Match coordinator mode to the resumed session's mode

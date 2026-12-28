@@ -110,30 +110,22 @@ async function finalizeHook(
   })
 }
 
+type AsyncHookResponse = {
+  processId: string
+  response: SyncHookJSONOutput
+  hookName: string
+  hookEvent: HookEvent | 'StatusLine' | 'FileSuggestion'
+  toolName?: string
+  pluginId?: string
+  stdout: string
+  stderr: string
+  exitCode?: number
+}
+
 export async function checkForAsyncHookResponses(): Promise<
-  Array<{
-    processId: string
-    response: SyncHookJSONOutput
-    hookName: string
-    hookEvent: HookEvent | 'StatusLine' | 'FileSuggestion'
-    toolName?: string
-    pluginId?: string
-    stdout: string
-    stderr: string
-    exitCode?: number
-  }>
+  AsyncHookResponse[]
 > {
-  const responses: {
-    processId: string
-    response: SyncHookJSONOutput
-    hookName: string
-    hookEvent: HookEvent | 'StatusLine' | 'FileSuggestion'
-    toolName?: string
-    pluginId?: string
-    stdout: string
-    stderr: string
-    exitCode?: number
-  }[] = []
+  const responses: AsyncHookResponse[] = []
 
   const pendingCount = pendingHooks.size
   logForDebugging(`Hooks: Found ${pendingCount} total hooks in registry`)
@@ -291,7 +283,7 @@ export async function finalizePendingAsyncHooks(): Promise<void> {
         )
       } else {
         if (hook.shellCommand && hook.shellCommand.status !== 'killed') {
-          hook.shellCommand.kill()
+          await hook.shellCommand.kill()
         }
         await finalizeHook(hook, 1, 'cancelled')
       }

@@ -2,7 +2,10 @@ import memoize from 'lodash-es/memoize.js'
 import { basename } from 'path'
 import type { OutputStyleConfig } from '../constants/outputStyles.js'
 import { logForDebugging } from '../utils/debug.js'
-import { coerceDescriptionToString } from '../utils/frontmatterParser.js'
+import {
+  coerceDescriptionToString,
+  coerceNameToString,
+} from '../utils/frontmatterParser.js'
 import { logError } from '../utils/log.js'
 import {
   extractDescriptionFromMarkdown,
@@ -11,15 +14,15 @@ import {
 import { clearPluginOutputStyleCache } from '../utils/plugins/loadPluginOutputStyles.js'
 
 /**
- * Loads markdown files from .claude/output-styles directories throughout the project
- * and from ~/.claude/output-styles directory and converts them to output styles.
+ * Loads markdown files from .openclaude/output-styles directories throughout the project
+ * and from ~/.openclaude/output-styles directory and converts them to output styles.
  *
  * Each filename becomes a style name, and the file content becomes the style prompt.
  * The frontmatter provides name and description.
  *
  * Structure:
- * - Project .claude/output-styles/*.md -> project styles
- * - User ~/.claude/output-styles/*.md -> user styles (overridden by project styles)
+ * - Project .openclaude/output-styles/*.md -> project styles
+ * - User ~/.openclaude/output-styles/*.md -> user styles (overridden by project styles)
  *
  * @param cwd Current working directory for project directory traversal
  */
@@ -38,7 +41,7 @@ export const getOutputStyleDirStyles = memoize(
             const styleName = fileName.replace(/\.md$/, '')
 
             // Get style configuration from frontmatter
-            const name = (frontmatter['name'] || styleName) as string
+            const name = coerceNameToString(frontmatter['name']) ?? styleName
             const description =
               coerceDescriptionToString(
                 frontmatter['description'],

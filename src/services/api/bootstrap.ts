@@ -3,6 +3,7 @@ import isEqual from 'lodash-es/isEqual.js'
 import type { RouteDiscoveryResult } from '../../integrations/discoveryService.js'
 import {
   discoverModelsForRoute,
+  getRouteDiscoveryHeaders,
   resolveDiscoveryRouteIdFromBaseUrl,
 } from '../../integrations/discoveryService.js'
 import {
@@ -10,21 +11,26 @@ import {
   getGateway,
   getVendor,
 } from '../../integrations/index.js'
-import { resolveRouteCredentialValue } from '../../integrations/routeMetadata.js'
+import {
+  resolveRouteCredentialValue,
+} from '../../integrations/routeMetadata.js'
 import { firstUsableCredential, hasInvalidCredentialPlaceholder } from './credentialPool.js'
 import {
   getAnthropicApiKey,
   getClaudeAIOAuthTokens,
   hasProfileScope,
 } from 'src/utils/auth.js'
-import { z } from 'zod'
+import { z } from 'zod/v4'
 import { getOauthConfig, OAUTH_BETA_HEADER } from '../../constants/oauth.js'
 import { getGlobalConfig, saveGlobalConfig } from '../../utils/config.js'
 import { logForDebugging } from '../../utils/debug.js'
 import { withOAuth401Retry } from '../../utils/http.js'
 import { lazySchema } from '../../utils/lazySchema.js'
 import { logError } from '../../utils/log.js'
-import { getAPIProvider } from '../../utils/model/providers.js'
+import {
+  getAPIProvider,
+  isFirstPartyAnthropicBaseUrl,
+} from '../../utils/model/providers.js'
 import { isEssentialTrafficOnly } from '../../utils/privacyLevel.js'
 import type { ModelOption } from '../../utils/model/modelOptions.js'
 import {
@@ -40,7 +46,7 @@ import {
 
 const bootstrapResponseSchema = lazySchema(() =>
   z.object({
-    client_data: z.record(z.unknown()).nullish(),
+    client_data: z.record(z.string(), z.unknown()).nullish(),
     additional_model_options: z
       .array(
         z
@@ -74,7 +80,15 @@ function normalizeDiscoveredModelLookupKey(model: string): string {
 export function getDiscoveredModelApiNames(
   discovered: RouteDiscoveryResult | null,
 ): string[] | null {
-  const discoveredModels = discovered?.models
+  if (
+    !discovered ||
+    (discovered.source !== 'static' &&
+      (discovered.discoveredModelCount ?? 0) === 0)
+  ) {
+    return null
+  }
+
+  const discoveredModels = discovered.models
     .map(model => model.apiName)
     .filter(model => model.trim())
   return discoveredModels?.length ? discoveredModels : null
@@ -121,7 +135,7 @@ async function fetchBootstrapAPI(): Promise<BootstrapResponse | null> {
     return null
   }
 
-  if (getAPIProvider() !== 'firstParty') {
+  if (getAPIProvider() !== 'firstParty' || !isFirstPartyAnthropicBaseUrl()) {
     logForDebugging('[Bootstrap] Skipped: 3P provider')
     return null
   }
@@ -196,6 +210,19 @@ async function fetchBootstrapAPI(): Promise<BootstrapResponse | null> {
   }
 }
 
+function getSafeBaseUrlForDebug(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl)
+    parsed.username = ''
+    parsed.password = ''
+    parsed.search = ''
+    parsed.hash = ''
+    return parsed.toString()
+  } catch {
+    return 'invalid-base-url'
+  }
+}
+
 type FetchLocalOpenAIModelOptionsDeps = {
   discoverModelsForRoute?: typeof discoverModelsForRoute
   getAdditionalModelOptionsCacheScope?: typeof getAdditionalModelOptionsCacheScope
@@ -218,8 +245,13 @@ export async function fetchLocalOpenAIModelOptions(
     return null
   }
 
+  const processEnvSnapshot = { ...process.env }
   const { baseUrl } = resolveRequest()
-  const routeId = resolveDiscoveryRouteIdFromBaseUrl(baseUrl)
+  const routeId =
+    resolveDiscoveryRouteIdFromBaseUrl(baseUrl) ??
+    (processEnvSnapshot.OPENCLAUDE_PROVIDER_ROUTE_ID?.trim() === 'rapid-mlx'
+      ? 'rapid-mlx'
+      : null)
   const routeLabel =
     (routeId
       ? getGateway(routeId)?.label ?? getVendor(routeId)?.label
@@ -227,11 +259,22 @@ export async function fetchLocalOpenAIModelOptions(
   const routeCredential = resolveRouteCredentialValue({
     routeId: routeId ?? 'custom',
     baseUrl,
-    processEnv: process.env,
+    processEnv: processEnvSnapshot,
   })
   const apiKey = hasInvalidCredentialPlaceholder(routeCredential)
     ? undefined
     : firstUsableCredential(routeCredential)
+
+  const customHeaders = parseCustomHeadersEnv(
+    processEnvSnapshot.ANTHROPIC_CUSTOM_HEADERS,
+  )
+  const fallbackHeaders = routeId
+    ? getRouteDiscoveryHeaders(routeId, {
+        baseUrl,
+        headers: customHeaders,
+        processEnv: processEnvSnapshot,
+      })
+    : customHeaders
 
   const discoverModels = deps.discoverModelsForRoute ?? discoverModelsForRoute
   const listModels = deps.listOpenAICompatibleModels ?? listOpenAICompatibleModels
@@ -239,7 +282,8 @@ export async function fetchLocalOpenAIModelOptions(
     ? await discoverModels(routeId, {
         baseUrl,
         apiKey,
-        headers: parseCustomHeadersEnv(process.env.ANTHROPIC_CUSTOM_HEADERS),
+        headers: customHeaders,
+        processEnv: processEnvSnapshot,
       })
     : null
   const models =
@@ -247,11 +291,13 @@ export async function fetchLocalOpenAIModelOptions(
     (await listModels({
       baseUrl,
       apiKey,
-      headers: parseCustomHeadersEnv(process.env.ANTHROPIC_CUSTOM_HEADERS),
+      headers: fallbackHeaders,
     }))
 
   if (models === null) {
-    logForDebugging('[Bootstrap] Local OpenAI model discovery failed')
+    logForDebugging(
+      `[Bootstrap] OpenAI-compatible model discovery failed for ${getSafeBaseUrlForDebug(baseUrl)}`,
+    )
     return null
   }
 

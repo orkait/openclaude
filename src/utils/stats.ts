@@ -1,6 +1,8 @@
 import { feature } from 'bun:bundle'
+import { createReadStream } from 'fs'
 import { open } from 'fs/promises'
 import { basename, dirname, join, sep } from 'path'
+import { createInterface } from 'readline'
 import type { ModelUsage } from 'src/entrypoints/agentSdkTypes.js'
 import type { Entry, TranscriptMessage } from '../types/logs.js'
 import { logForDebugging } from './debug.js'
@@ -15,14 +17,21 @@ import { jsonParse } from './slowOperations.js'
 import {
   getTodayDateString,
   getYesterdayDateString,
+  comparePersistedDates,
   isDateBefore,
   loadStatsCache,
   mergeCacheWithNewStats,
   type PersistedStatsCache,
   saveStatsCache,
+  parsePersistedDateMs,
   toDateString,
   withStatsCacheLock,
 } from './statsCache.js'
+
+// Re-exported so the persisted-date helpers stay reachable from the stats
+// surface; they live in statsCache.js because the cache writer needs them too
+// and this module already depends on that one.
+export { comparePersistedDates }
 
 export type DailyActivity = {
   date: string // YYYY-MM-DD format
@@ -111,6 +120,70 @@ type ProcessOptions = {
   toDate?: string
 }
 
+function speculationTimeSavedInRange(
+  entry: { timestamp?: unknown; timeSavedMs?: unknown },
+  fromDate?: string,
+  toDate?: string,
+): number {
+  if (
+    typeof entry.timestamp !== 'string' ||
+    typeof entry.timeSavedMs !== 'number' ||
+    !Number.isFinite(entry.timeSavedMs)
+  ) {
+    return 0
+  }
+
+  const acceptedAt = new Date(entry.timestamp)
+  if (Number.isNaN(acceptedAt.getTime())) return 0
+
+  const acceptedDate = toDateString(acceptedAt)
+  if (
+    (fromDate && isDateBefore(acceptedDate, fromDate)) ||
+    (toDate && isDateBefore(toDate, acceptedDate))
+  ) {
+    return 0
+  }
+
+  return entry.timeSavedMs
+}
+
+async function readSpeculationTimeSavedInRange(
+  filePath: string,
+  fromDate?: string,
+  toDate?: string,
+): Promise<number> {
+  let total = 0
+  const lines = createInterface({
+    input: createReadStream(filePath),
+    crlfDelay: Infinity,
+  })
+
+  for await (const line of lines) {
+    if (!line.includes('"speculation-accept"')) continue
+    try {
+      const entry: unknown = jsonParse(line)
+      if (
+        entry &&
+        typeof entry === 'object' &&
+        'type' in entry &&
+        entry.type === 'speculation-accept' &&
+        'timestamp' in entry &&
+        'timeSavedMs' in entry
+      ) {
+        total += speculationTimeSavedInRange(
+          { timestamp: entry.timestamp, timeSavedMs: entry.timeSavedMs },
+          fromDate,
+          toDate,
+        )
+      }
+    } catch {
+      // Ignore malformed entries, matching the regular JSONL parser behavior.
+    }
+  }
+
+  return total
+}
+
 /**
  * Process session files and extract stats.
  * Can filter by date range.
@@ -154,6 +227,7 @@ async function processSessionFiles(
                   entries: null,
                   error: null,
                   skipped: true,
+                  speculationTimeSavedMs: 0,
                 }
               }
               fileSize = fileStat.size
@@ -171,19 +245,44 @@ async function processSessionFiles(
                   entries: null,
                   error: null,
                   skipped: true,
+                  speculationTimeSavedMs:
+                    await readSpeculationTimeSavedInRange(
+                      sessionFile,
+                      fromDate,
+                      toDate,
+                    ),
                 }
               }
             }
           }
           const entries = await readJSONLFile<Entry>(sessionFile)
-          return { sessionFile, entries, error: null, skipped: false }
+          return {
+            sessionFile,
+            entries,
+            error: null,
+            skipped: false,
+            speculationTimeSavedMs: 0,
+          }
         } catch (error) {
-          return { sessionFile, entries: null, error, skipped: false }
+          return {
+            sessionFile,
+            entries: null,
+            error,
+            skipped: false,
+            speculationTimeSavedMs: 0,
+          }
         }
       }),
     )
 
-    for (const { sessionFile, entries, error, skipped } of results) {
+    for (const {
+      sessionFile,
+      entries,
+      error,
+      skipped,
+      speculationTimeSavedMs,
+    } of results) {
+      totalSpeculationTimeSavedMs += speculationTimeSavedMs
       if (skipped) continue
       if (error || !entries) {
         logForDebugging(
@@ -199,7 +298,11 @@ async function processSessionFiles(
         if (isTranscriptMessage(entry)) {
           messages.push(entry)
         } else if (entry.type === 'speculation-accept') {
-          totalSpeculationTimeSavedMs += entry.timeSavedMs
+          totalSpeculationTimeSavedMs += speculationTimeSavedInRange(
+            entry,
+            fromDate,
+            toDate,
+          )
         }
       }
 
@@ -547,14 +650,25 @@ function cacheToStats(
   }
 
   // Find first/last session dates
+  // Seeded from the persisted cache, which can hold a corrupt firstSessionDate.
+  // An unparseable seed that sorts lexically before real timestamps would never
+  // be displaced by comparePersistedDates, locking in a wrong totalDays. Treat
+  // it as absent so a valid session date takes over.
   let firstSessionDate = cache.firstSessionDate
   let lastSessionDate: string | null = null
   if (todayStats) {
     for (const session of todayStats.sessionStats) {
-      if (!firstSessionDate || session.timestamp < firstSessionDate) {
+      if (
+        !firstSessionDate ||
+        Number.isNaN(parsePersistedDateMs(firstSessionDate)) ||
+        comparePersistedDates(session.timestamp, firstSessionDate) < 0
+      ) {
         firstSessionDate = session.timestamp
       }
-      if (!lastSessionDate || session.timestamp > lastSessionDate) {
+      if (
+        !lastSessionDate ||
+        comparePersistedDates(session.timestamp, lastSessionDate) > 0
+      ) {
         lastSessionDate = session.timestamp
       }
     }
@@ -580,11 +694,7 @@ function cacheToStats(
 
   const totalDays =
     firstSessionDate && lastSessionDate
-      ? Math.ceil(
-          (new Date(lastSessionDate).getTime() -
-            new Date(firstSessionDate).getTime()) /
-            (1000 * 60 * 60 * 24),
-        ) + 1
+      ? inclusiveCalendarDaySpan(firstSessionDate, lastSessionDate)
       : 0
 
   const totalSpeculationTimeSavedMs =
@@ -665,7 +775,8 @@ export async function aggregateClaudeCodeStats(): Promise<ClaudeCodeStats> {
 
       if (
         historicalStats.sessionStats.length > 0 ||
-        historicalStats.dailyActivity.length > 0
+        historicalStats.dailyActivity.length > 0 ||
+        historicalStats.totalSpeculationTimeSavedMs > 0
       ) {
         result = mergeCacheWithNewStats(cache, historicalStats, yesterday)
         await saveStatsCache(result)
@@ -684,7 +795,8 @@ export async function aggregateClaudeCodeStats(): Promise<ClaudeCodeStats> {
 
       if (
         newStats.sessionStats.length > 0 ||
-        newStats.dailyActivity.length > 0
+        newStats.dailyActivity.length > 0 ||
+        newStats.totalSpeculationTimeSavedMs > 0
       ) {
         result = mergeCacheWithNewStats(cache, newStats, yesterday)
         await saveStatsCache(result)
@@ -772,10 +884,16 @@ function processedStatsToClaudeCodeStats(
   let firstSessionDate: string | null = null
   let lastSessionDate: string | null = null
   for (const session of stats.sessionStats) {
-    if (!firstSessionDate || session.timestamp < firstSessionDate) {
+    if (
+      !firstSessionDate ||
+      comparePersistedDates(session.timestamp, firstSessionDate) < 0
+    ) {
       firstSessionDate = session.timestamp
     }
-    if (!lastSessionDate || session.timestamp > lastSessionDate) {
+    if (
+      !lastSessionDate ||
+      comparePersistedDates(session.timestamp, lastSessionDate) > 0
+    ) {
       lastSessionDate = session.timestamp
     }
   }
@@ -803,11 +921,7 @@ function processedStatsToClaudeCodeStats(
   // Total days in range
   const totalDays =
     firstSessionDate && lastSessionDate
-      ? Math.ceil(
-          (new Date(lastSessionDate).getTime() -
-            new Date(firstSessionDate).getTime()) /
-            (1000 * 60 * 60 * 24),
-        ) + 1
+      ? inclusiveCalendarDaySpan(firstSessionDate, lastSessionDate)
       : 0
 
   const result: ClaudeCodeStats = {
@@ -849,6 +963,32 @@ function getNextDay(dateStr: string): string {
   const date = new Date(dateStr)
   date.setDate(date.getDate() + 1)
   return toDateString(date)
+}
+
+/**
+ * Inclusive count of calendar days spanned by two ISO timestamps, on the same
+ * UTC-date basis as activeDays/dailyActivity (via toDateString). The endpoints
+ * are full timestamps, so diffing them raw and Math.ceil-ing rounds any partial
+ * day up to a whole one; adding 1 for inclusivity then double-counts it (a
+ * single active day would report 2). Snap both ends to their date first so the
+ * gap is an exact multiple of 24h before adding the inclusive +1.
+ */
+export function inclusiveCalendarDaySpan(
+  firstIso: string,
+  lastIso: string,
+): number {
+  const firstMs = parsePersistedDateMs(firstIso)
+  const lastMs = parsePersistedDateMs(lastIso)
+  // A persisted cache can carry a corrupt date. Passing that to
+  // `new Date(...).toISOString()` throws RangeError, which would abort the whole
+  // `/stats` render, so bail out to the same 0 the callers already use when an
+  // endpoint is missing.
+  if (Number.isNaN(firstMs) || Number.isNaN(lastMs)) {
+    return 0
+  }
+  const firstDay = new Date(toDateString(new Date(firstMs))).getTime()
+  const lastDay = new Date(toDateString(new Date(lastMs))).getTime()
+  return Math.round((lastDay - firstDay) / (1000 * 60 * 60 * 24)) + 1
 }
 
 function calculateStreaks(dailyActivity: DailyActivity[]): StreakInfo {

@@ -28,6 +28,7 @@ import {
   permissionModeFromString,
   permissionModeTitle,
 } from './PermissionMode.js'
+import { isPermissiveSafety } from './safetyLevel.js'
 import { applyPermissionRulesToPermissionContext } from './permissions.js'
 import { getStartupDangerousPermissionPromptState } from './dangerousModePromptRuntime.js'
 import { loadAllPermissionRulesFromDisk } from './permissionsLoader.js'
@@ -61,7 +62,7 @@ import {
   getFsImplementation,
   safeResolvePath,
 } from '../../utils/fsOperations.js'
-import { modelSupportsAutoMode } from '../betas.js'
+import { getAutoModeEndpointTrust, modelSupportsAutoMode } from '../betas.js'
 import { logForDebugging } from '../debug.js'
 import { gracefulShutdown } from '../gracefulShutdown.js'
 import { getMainLoopModel } from '../model/model.js'
@@ -83,6 +84,7 @@ import type {
   PermissionUpdateDestination,
 } from './PermissionUpdateSchema.js'
 import {
+  normalizePermissionRuleString,
   normalizeLegacyToolName,
   permissionRuleValueFromString,
   permissionRuleValueToString,
@@ -98,30 +100,11 @@ import {
  * 2. Prefix rules for script interpreters (python:*, node:*, etc.)
  * 3. Wildcard rules matching interpreters (python*, node*, etc.)
  */
-export function isDangerousBashPermission(
-  toolName: string,
-  ruleContent: string | undefined,
+function matchesBashPatternFamily(
+  content: string,
+  patterns: readonly string[],
 ): boolean {
-  // Only check Bash rules
-  if (toolName !== BASH_TOOL_NAME) {
-    return false
-  }
-
-  // Tool-level allow (Bash with no content, or Bash(*)) - allows ALL commands
-  if (ruleContent === undefined || ruleContent === '') {
-    return true
-  }
-
-  const content = ruleContent.trim().toLowerCase()
-
-  // Standalone wildcard (*) matches everything
-  if (content === '*') {
-    return true
-  }
-
-  // Check for dangerous patterns with prefix syntax (e.g., "python:*")
-  // or wildcard syntax (e.g., "python*")
-  for (const pattern of DANGEROUS_BASH_PATTERNS) {
+  for (const pattern of patterns) {
     const lowerPattern = pattern.toLowerCase()
 
     // Exact match to the pattern itself (e.g., "python" as a rule)
@@ -151,6 +134,51 @@ export function isDangerousBashPermission(
   }
 
   return false
+}
+
+export function isDangerousBashPermission(
+  toolName: string,
+  ruleContent: string | undefined,
+): boolean {
+  // Only check Bash rules
+  if (toolName !== BASH_TOOL_NAME) {
+    return false
+  }
+
+  // Tool-level allow (Bash with no content, or Bash(*)) - allows ALL commands
+  if (ruleContent === undefined || ruleContent === '') {
+    return true
+  }
+
+  const content = ruleContent.trim().toLowerCase()
+
+  // Standalone wildcard (*) matches everything
+  if (content === '*') {
+    return true
+  }
+
+  // Check for dangerous patterns with prefix syntax (e.g., "python:*")
+  // or wildcard syntax (e.g., "python*")
+  return matchesBashPatternFamily(content, DANGEROUS_BASH_PATTERNS)
+}
+
+function isPermissiveSafetyAllowedBashRule(
+  ruleValue: PermissionRuleValue,
+): boolean {
+  if (ruleValue.toolName !== BASH_TOOL_NAME || !ruleValue.ruleContent) {
+    return false
+  }
+
+  const content = ruleValue.ruleContent.trim().toLowerCase()
+  if (content === '*') {
+    return false
+  }
+
+  const relaxedPatterns = CROSS_PLATFORM_CODE_EXEC.filter(
+    pattern => pattern !== 'bash' && pattern !== 'sh' && pattern !== 'ssh',
+  )
+
+  return matchesBashPatternFamily(content, relaxedPatterns)
 }
 
 /**
@@ -533,7 +561,15 @@ export function stripDangerousPermissionsForAutoMode(
       })
     }
   }
-  const dangerousPermissions = findDangerousClassifierPermissions(rules, [])
+  let dangerousPermissions = findDangerousClassifierPermissions(rules, [])
+  if (isPermissiveSafety()) {
+    // Permissive mode only keeps the false-positive-prone Bash interpreter and
+    // package-runner rules requested in #1616. Broad shell/sub-agent allow rules
+    // still bypass the auto-mode classifier and must continue to be stripped.
+    dangerousPermissions = dangerousPermissions.filter(
+      permission => !isPermissiveSafetyAllowedBashRule(permission.ruleValue),
+    )
+  }
   if (dangerousPermissions.length === 0) {
     return {
       ...context,
@@ -753,8 +789,8 @@ function isSymlinkTo({
 
 function isDangerousDefaultPermissionMode(
   mode: PermissionMode,
-): mode is 'bypassPermissions' | 'fullAccess' {
-  return mode === 'bypassPermissions' || mode === 'fullAccess'
+): mode is 'bypassPermissions' | 'fullAccess' | 'auto' {
+  return mode === 'bypassPermissions' || mode === 'fullAccess' || mode === 'auto'
 }
 
 export function getEffectiveDefaultPermissionModeFromSettingsSources(
@@ -860,11 +896,11 @@ export function initialPermissionModeFromCLI({
     // settings (e.g. bypassPermissions would otherwise silently grant full
     // access in a remote environment).
     if (
-      isEnvTruthy(process.env.CLAUDE_CODE_REMOTE) &&
+      isEnvTruthy(process.env.OPENCLAUDE_REMOTE) &&
       !['acceptEdits', 'plan', 'default'].includes(settingsMode)
     ) {
       logForDebugging(
-        `settings defaultMode "${settingsMode}" is not supported in CLAUDE_CODE_REMOTE — only acceptEdits and plan are allowed`,
+        `settings defaultMode "${settingsMode}" is not supported in OPENCLAUDE_REMOTE — only acceptEdits and plan are allowed`,
         { level: 'warn' },
       )
       logEvent('tengu_ccr_unsupported_default_mode_ignored', {
@@ -910,10 +946,6 @@ export function initialPermissionModeFromCLI({
 
     result = { mode, notification } // Use the first valid mode
     break
-  }
-
-  if (!result) {
-    result = { mode: 'default', notification }
   }
 
   if (!result) {
@@ -1010,7 +1042,7 @@ export async function initializeToolPermissionContext({
   // Normalize legacy tool names (e.g., 'Task' → 'Agent') so that in-memory
   // rule removal in stripDangerousPermissionsForAutoMode matches correctly.
   const parsedAllowedToolsCli = parseToolListFromCLI(allowedToolsCli).map(
-    rule => permissionRuleValueToString(permissionRuleValueFromString(rule)),
+    normalizePermissionRuleString,
   )
   let parsedDisallowedToolsCli = parseToolListFromCLI(disallowedToolsCli)
 
@@ -1072,8 +1104,8 @@ export async function initializeToolPermissionContext({
   let overlyBroadBashPermissions: DangerousPermissionInfo[] = []
   if (
     process.env.USER_TYPE === 'ant' &&
-    !isEnvTruthy(process.env.CLAUDE_CODE_REMOTE) &&
-    process.env.CLAUDE_CODE_ENTRYPOINT !== 'local-agent'
+    !isEnvTruthy(process.env.OPENCLAUDE_REMOTE) &&
+    process.env.OPENCLAUDE_ENTRYPOINT !== 'local-agent'
   ) {
     overlyBroadBashPermissions = [
       ...findOverlyBroadBashPermissions(rulesFromDisk, parsedAllowedToolsCli),
@@ -1434,12 +1466,15 @@ function parseAutoModeEnabledState(value: unknown): AutoModeEnabledState {
   if (value === 'enabled' || value === 'disabled' || value === 'opt-in') {
     return value
   }
+  // The open build has no remote config. Only fill a missing value, never
+  // override an explicit disable or a malformed state.
+  if (value === undefined && getAutoModeEndpointTrust()) return 'opt-in'
   return AUTO_MODE_ENABLED_DEFAULT
 }
 
 /**
  * Reads the `enabled` field from tengu_auto_mode_config (cached, may be stale).
- * Defaults to 'disabled' if GrowthBook is unavailable or the field is unset.
+ * Defaults to 'disabled' except for an explicitly trusted custom endpoint.
  * Other surfaces (IDE, Desktop) should call this to decide whether to surface
  * auto mode in their mode pickers.
  */

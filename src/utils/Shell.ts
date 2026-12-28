@@ -15,6 +15,7 @@ import { logForDebugging } from './debug.js'
 import { errorMessage, isENOENT } from './errors.js'
 import { getFsImplementation } from './fsOperations.js'
 import { logError } from './log.js'
+import { normalizeAbortReason } from './abortReasons.js'
 import {
   createAbortedCommand,
   createFailedCommand,
@@ -71,7 +72,7 @@ function isExecutable(shellPath: string): boolean {
  */
 export async function findSuitableShell(): Promise<string> {
   // Check for explicit shell override first
-  const shellOverride = process.env.CLAUDE_CODE_SHELL
+  const shellOverride = process.env.OPENCLAUDE_SHELL
   if (shellOverride) {
     // Validate it's a supported shell type
     const isSupported =
@@ -82,7 +83,7 @@ export async function findSuitableShell(): Promise<string> {
     } else {
       // Note, if we ever want to add support for new shells here we'll need to update or Bash tool parsing to account for this
       logForDebugging(
-        `CLAUDE_CODE_SHELL="${shellOverride}" is not a valid bash/zsh path, falling back to detection`,
+        `OPENCLAUDE_SHELL="${shellOverride}" is not a valid bash/zsh path, falling back to detection`,
       )
     }
   }
@@ -268,7 +269,9 @@ export async function exec(
 
   // If already aborted, don't spawn the process at all
   if (abortSignal.aborted) {
-    return createAbortedCommand()
+    return createAbortedCommand(undefined, {
+      abortReason: normalizeAbortReason(abortSignal.reason),
+    })
   }
 
   const binShell = provider.shellPath
@@ -351,7 +354,7 @@ export async function exec(
         ...envOverrides,
         ...(process.env.USER_TYPE === 'ant'
           ? {
-              CLAUDE_CODE_SESSION_ID: getSessionId(),
+              OPENCLAUDE_SESSION_ID: getSessionId(),
             }
           : {}),
       },
@@ -463,9 +466,16 @@ export async function exec(
 
     logForDebugging(`Shell exec error: ${errorMessage(error)}`)
 
-    return createAbortedCommand(undefined, {
+    if (abortSignal.aborted) {
+      return createAbortedCommand(undefined, {
+        code: 126, // Standard Unix code for execution errors
+        stderr: errorMessage(error),
+        abortReason: normalizeAbortReason(abortSignal.reason),
+      })
+    }
+
+    return createFailedCommand(errorMessage(error), {
       code: 126, // Standard Unix code for execution errors
-      stderr: errorMessage(error),
     })
   }
 }

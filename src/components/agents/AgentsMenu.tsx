@@ -1,7 +1,7 @@
 import { c as _c } from "react-compiler-runtime";
 import chalk from 'chalk';
 import * as React from 'react';
-import { useCallback, useMemo, useState } from 'react';
+import { useState } from 'react';
 import type { SettingSource } from 'src/utils/settings/constants.js';
 import type { CommandResultDisplay } from '../../commands.js';
 import { useExitOnCtrlCDWithKeybindings } from '../../hooks/useExitOnCtrlCDWithKeybindings.js';
@@ -15,7 +15,6 @@ import { toError } from '../../utils/errors.js';
 import { logError } from '../../utils/log.js';
 import { Select } from '../CustomSelect/select.js';
 import { Dialog } from '../design-system/Dialog.js';
-import { AgentDetail } from './AgentDetail.js';
 import { AgentDetailDialog } from './AgentDetailDialog.js';
 import { AgentEditor } from './AgentEditor.js';
 import { AgentNavigationFooter } from './AgentNavigationFooter.js';
@@ -135,6 +134,7 @@ export function AgentsMenu(t0) {
       localSettings: t7,
       flagSettings: t8,
       plugin: t9,
+      sdk: allAgents.filter(a => a.source === "sdk"),
       all: allAgents
     };
     $[16] = allAgents;
@@ -202,7 +202,7 @@ export function AgentsMenu(t0) {
       {
         let t13;
         if ($[28] !== agentsBySource || $[29] !== modeState.source) {
-          t13 = modeState.source === "all" ? [...agentsBySource["built-in"], ...agentsBySource.userSettings, ...agentsBySource.projectSettings, ...agentsBySource.localSettings, ...agentsBySource.policySettings, ...agentsBySource.flagSettings, ...agentsBySource.plugin] : agentsBySource[modeState.source];
+          t13 = modeState.source === "all" ? [...agentsBySource["built-in"], ...agentsBySource.userSettings, ...agentsBySource.projectSettings, ...agentsBySource.localSettings, ...agentsBySource.policySettings, ...agentsBySource.flagSettings, ...agentsBySource.plugin, ...agentsBySource.sdk] : agentsBySource[modeState.source];
           $[28] = agentsBySource;
           $[29] = modeState.source;
           $[30] = t13;
@@ -320,7 +320,7 @@ export function AgentsMenu(t0) {
         }
         const freshAgent_1 = t13;
         const agentToUse = freshAgent_1 || modeState.agent;
-        const isEditable = agentToUse.source !== "built-in" && agentToUse.source !== "plugin" && agentToUse.source !== "flagSettings";
+        const isEditable = agentToUse.source !== "built-in" && agentToUse.source !== "plugin" && agentToUse.source !== "flagSettings" && agentToUse.source !== "sdk";
         const isActiveAgent = agentToUse.agentType === activeAgentName;
         const sessionAgentToUse = agents.find(a_10 => a_10.agentType === agentToUse.agentType) ?? agentToUse;
         const editableItems = isEditable ? [{

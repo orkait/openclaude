@@ -6,7 +6,7 @@ import { logForDebugging } from './debug.js'
 /** JSON key in the shared OpenClaude secure storage blob. */
 export const GITHUB_MODELS_STORAGE_KEY = 'githubModels' as const
 export const GITHUB_MODELS_HYDRATED_ENV_MARKER =
-  'CLAUDE_CODE_GITHUB_TOKEN_HYDRATED' as const
+  'OPENCLAUDE_GITHUB_TOKEN_HYDRATED' as const
 
 export type GithubModelsCredentialBlob = {
   accessToken: string
@@ -86,7 +86,7 @@ export async function readGithubModelsTokenAsync(): Promise<string | undefined> 
  * stored token into process.env so the OpenAI shim and validation see it.
  */
 export function hydrateGithubModelsTokenFromSecureStorage(): void {
-  if (!isEnvTruthy(process.env.CLAUDE_CODE_USE_GITHUB)) {
+  if (!isEnvTruthy(process.env.OPENCLAUDE_USE_GITHUB)) {
     delete process.env[GITHUB_MODELS_HYDRATED_ENV_MARKER]
     return
   }
@@ -121,6 +121,40 @@ export function hydrateGithubModelsTokenFromSecureStorage(): void {
 }
 
 /**
+ * Undo {@link hydrateGithubModelsTokenFromSecureStorage} for the current
+ * session: drop a `GITHUB_TOKEN` (or, for a `copilot_key` blob, a
+ * `GITHUB_COPILOT_KEY`) that was hydrated from secure storage along with its
+ * marker. A user-supplied value — one that does not match the stored
+ * credential — is preserved. No-op when the hydration marker is absent.
+ *
+ * `storedToken` is the secure-storage credential, passed in so callers control
+ * whether it is read before or after they clear it (the delete path reads it
+ * before clearing; the switch-to-Anthropic path leaves it in place).
+ */
+export function clearHydratedGithubModelsTokenFromEnv(storedToken?: string): void {
+  if (process.env[GITHUB_MODELS_HYDRATED_ENV_MARKER] !== '1') {
+    return
+  }
+  const normalizedStored = storedToken?.trim()
+  const sessionToken = process.env.GITHUB_TOKEN?.trim()
+  if (sessionToken && (!normalizedStored || sessionToken === normalizedStored)) {
+    delete process.env.GITHUB_TOKEN
+  }
+  // Hydration has two modes (see hydrateGithubModelsTokenFromSecureStorage): a
+  // `copilot_key` blob populates GITHUB_COPILOT_KEY instead of GITHUB_TOKEN.
+  // Undo that branch symmetrically, otherwise the marker is removed while the
+  // hydrated Copilot key is left behind in the session.
+  const sessionCopilotKey = process.env.GITHUB_COPILOT_KEY?.trim()
+  if (
+    sessionCopilotKey &&
+    (!normalizedStored || sessionCopilotKey === normalizedStored)
+  ) {
+    delete process.env.GITHUB_COPILOT_KEY
+  }
+  delete process.env[GITHUB_MODELS_HYDRATED_ENV_MARKER]
+}
+
+/**
  * Startup auto-refresh for GitHub Models mode.
  *
  * If a stored Copilot token is expired/invalid and an OAuth token is present,
@@ -129,7 +163,7 @@ export function hydrateGithubModelsTokenFromSecureStorage(): void {
  * For GHE instances, the token exchange is routed through the GHE endpoint.
  */
 export async function refreshGithubModelsTokenIfNeeded(): Promise<boolean> {
-  if (!isEnvTruthy(process.env.CLAUDE_CODE_USE_GITHUB)) {
+  if (!isEnvTruthy(process.env.OPENCLAUDE_USE_GITHUB)) {
     return false
   }
   if (isBareMode()) {

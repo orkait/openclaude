@@ -42,6 +42,7 @@ import {
   getMcpInstructionsDeltaAttachment,
 } from '../../utils/attachments.js'
 import { getGlobalConfig, getMemoryPath } from '../../utils/config.js'
+import { getSessionProviderProfile } from '../../utils/providerProfiles.js'
 import { COMPACT_MAX_OUTPUT_TOKENS } from '../../utils/context.js'
 import { createChildAbortController } from '../../utils/abortController.js'
 import {
@@ -50,7 +51,10 @@ import {
 } from '../../utils/contextAnalysis.js'
 import { logForDebugging } from '../../utils/debug.js'
 import { hasExactErrorMessage } from '../../utils/errors.js'
-import { cacheToObject } from '../../utils/fileStateCache.js'
+import {
+  cacheToObject,
+  createFileStateCacheWithSizeLimit,
+} from '../../utils/fileStateCache.js'
 import {
   type CacheSafeParams,
   runForkedAgent,
@@ -61,6 +65,7 @@ import {
 } from '../../utils/hooks.js'
 import { logError } from '../../utils/log.js'
 import { MEMORY_TYPE_VALUES } from '../../utils/memory/types.js'
+import { requestAbort } from '../../utils/interruptionTrace.js'
 import {
   createCompactBoundaryMessage,
   createUserMessage,
@@ -138,6 +143,32 @@ export const POST_COMPACT_MAX_TOKENS_PER_SKILL = 5_000
 export const POST_COMPACT_SKILLS_TOKEN_BUDGET = 25_000
 const MAX_COMPACT_STREAMING_RETRIES = 2
 const COMPACT_TIMEOUT_MS = 120_000
+
+/**
+ * Resolve the raw model name used for conversation compaction.
+ *
+ * Precedence: this session's provider profile `compactModel` wins
+ * over the global `compactModel`, which falls back to undefined (callers then
+ * use the main loop model). The profile-level setting exists because a
+ * profile's endpoint only serves its own model set — a global
+ * compactModel naming a model that endpoint does not serve makes every
+ * compaction call fail with a provider 400 (e.g. a local endpoint serving
+ * one model, or a gateway whose compactor differs from its chat models).
+ * For the same reason a saved profile that this session does not use is ignored.
+ */
+function resolveCompactModelOverride(): string | undefined {
+  return (
+    getSessionProviderProfile()?.compactModel ?? getGlobalConfig().compactModel
+  )
+}
+
+function requestCompactTimeoutAbort(controller: AbortController): void {
+  requestAbort(controller, undefined, {
+    source: 'compact_timeout',
+    subsystem: 'compact',
+    controllerRole: 'compact-fork',
+  })
+}
 
 /**
  * Strip image blocks from user messages before sending for compaction.
@@ -235,6 +266,26 @@ export const ERROR_MESSAGE_NOT_ENOUGH_MESSAGES =
   'Not enough messages to compact.'
 const MAX_PTL_RETRIES = 3
 const PTL_RETRY_MARKER = '[earlier conversation truncated for compaction retry]'
+
+/** The summary request itself did not fit in the model's context window. */
+function isSummaryOverflow(
+  response: AssistantMessage,
+  text: string | null,
+): boolean {
+  return (
+    response.apiError === 'context_overflow' ||
+    text?.startsWith(PROMPT_TOO_LONG_ERROR_MESSAGE) === true
+  )
+}
+
+/**
+ * API errors arrive as assistant messages. Trust the flag as well as the text:
+ * many errors have their own wording, and accepting one as the summary would
+ * replace the whole conversation with it.
+ */
+function isSummaryApiError(response: AssistantMessage, text: string): boolean {
+  return response.isApiErrorMessage === true || startsWithApiErrorPrefix(text)
+}
 
 /**
  * Drops the oldest API-round groups from messages until tokenGap is covered.
@@ -392,7 +443,7 @@ export function mergeHookInstructions(
 /**
  * Whether the active provider can share the main conversation's prompt cache
  * during compaction. True for Anthropic-capable providers (firstParty/Bedrock/
- * Vertex/Foundry) AND GitHub Native Anthropic mode (CLAUDE_CODE_USE_GITHUB=1
+ * Vertex/Foundry) AND GitHub Native Anthropic mode (OPENCLAUDE_USE_GITHUB=1
  * with a Claude model): the latter routes through the native Anthropic client
  * where cache_control / prompt caching works. Mirrors the beta-header gate in
  * betas.ts so compaction cache-sharing and request shaping stay aligned —
@@ -460,8 +511,8 @@ export async function compactConversation(
     // (CCR/GHA/SDK) with cold GB cache and 3P providers where GB is disabled.
     // The GB flag is kept as a kill-switch.
     // streamCompactSummary() (below) follows the same gate; see also the
-    // provider-gate tests in src/services/compact/compact.test.ts.
-    const rawCompactModel = getGlobalConfig().compactModel
+    // provider-gate tests in src/services/compact/test/compact.test.ts.
+    const rawCompactModel = resolveCompactModelOverride()
     const compactModel =
       rawCompactModel !== undefined
         ? parseUserSpecifiedModel(rawCompactModel)
@@ -496,7 +547,7 @@ export async function compactConversation(
         cacheSafeParams: retryCacheSafeParams,
       })
       summary = getAssistantMessageText(summaryResponse)
-      if (!summary?.startsWith(PROMPT_TOO_LONG_ERROR_MESSAGE)) break
+      if (!isSummaryOverflow(summaryResponse, summary)) break
 
       // CC-1180: compact request itself hit prompt-too-long. Truncate the
       // oldest API-round groups and retry rather than leaving the user stuck.
@@ -543,7 +594,7 @@ export async function compactConversation(
       throw new Error(
         `Failed to generate conversation summary - response did not contain valid text content`,
       )
-    } else if (startsWithApiErrorPrefix(summary)) {
+    } else if (isSummaryApiError(summaryResponse, summary)) {
       logEvent('tengu_compact_failed', {
         reason:
           'api_error' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -553,12 +604,10 @@ export async function compactConversation(
       throw new Error(summary)
     }
 
-    // Store the current file state before clearing
+    // Store the current file state before clearing. The clears happen on
+    // the accepted path below, once the compacted result can no longer be
+    // discarded by a mid-flight abort.
     const preCompactReadFileState = cacheToObject(context.readFileState)
-
-    // Clear the cache
-    context.readFileState.clear()
-    context.loadedNestedMemoryPaths?.clear()
 
     // Intentionally NOT resetting sentSkillNames: re-injecting the full
     // skill_listing (~4K tokens) post-compact is pure cache_creation with
@@ -623,6 +672,12 @@ export async function compactConversation(
       postCompactFileAttachments.push(createAttachmentMessage(att))
     }
 
+    // A turn that started while attachments were generating aborts the
+    // compaction controller; the result will be discarded, so skip the
+    // SessionStart hooks rather than running user hooks for nothing.
+    if (context.abortController.signal.aborted) {
+      throw new APIUserAbortError({ message: ERROR_MESSAGE_USER_ABORT })
+    }
     context.onCompactProgress?.({
       type: 'hooks_start',
       hookType: 'session_start',
@@ -774,6 +829,15 @@ export async function compactConversation(
       .filter(Boolean)
       .join('\n')
 
+    // Cleared only here, on the accepted path: an aborted compaction is
+    // thrown away before this point and the active session keeps its
+    // read-file and nested-memory state.
+    if (context.abortController.signal.aborted) {
+      throw new APIUserAbortError({ message: ERROR_MESSAGE_USER_ABORT })
+    }
+    context.readFileState.clear()
+    context.loadedNestedMemoryPaths?.clear()
+
     return {
       boundaryMarker,
       summaryMessages,
@@ -919,7 +983,7 @@ export async function partialCompactConversation(
         cacheSafeParams: retryCacheSafeParams,
       })
       summary = getAssistantMessageText(summaryResponse)
-      if (!summary?.startsWith(PROMPT_TOO_LONG_ERROR_MESSAGE)) break
+      if (!isSummaryOverflow(summaryResponse, summary)) break
 
       ptlAttempts++
       const truncated =
@@ -956,7 +1020,7 @@ export async function partialCompactConversation(
       throw new Error(
         'Failed to generate conversation summary - response did not contain valid text content',
       )
-    } else if (startsWithApiErrorPrefix(summary)) {
+    } else if (isSummaryApiError(summaryResponse, summary)) {
       logEvent('tengu_partial_compact_failed', {
         reason:
           'api_error' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -965,10 +1029,9 @@ export async function partialCompactConversation(
       throw new Error(summary)
     }
 
-    // Store the current file state before clearing
+    // Store the current file state before clearing; as in
+    // compactConversation(), the clears happen on the accepted path below.
     const preCompactReadFileState = cacheToObject(context.readFileState)
-    context.readFileState.clear()
-    context.loadedNestedMemoryPaths?.clear()
     // Intentionally NOT resetting sentSkillNames — see compactConversation()
     // for rationale (~4K tokens saved per compact event).
 
@@ -1024,6 +1087,11 @@ export async function partialCompactConversation(
       postCompactFileAttachments.push(createAttachmentMessage(att))
     }
 
+    // Same abort guard as compactConversation(): skip SessionStart hooks
+    // when the compaction was cancelled mid-flight.
+    if (context.abortController.signal.aborted) {
+      throw new APIUserAbortError({ message: ERROR_MESSAGE_USER_ABORT })
+    }
     context.onCompactProgress?.({
       type: 'hooks_start',
       hookType: 'session_start',
@@ -1130,6 +1198,15 @@ export async function partialCompactConversation(
       direction === 'up_to'
         ? (summaryMessages.at(-1)?.uuid ?? boundaryMarker.uuid)
         : boundaryMarker.uuid
+
+    // Accepted path only — see compactConversation() for why the clears
+    // happen here rather than before attachment generation.
+    if (context.abortController.signal.aborted) {
+      throw new APIUserAbortError({ message: ERROR_MESSAGE_USER_ABORT })
+    }
+    context.readFileState.clear()
+    context.loadedNestedMemoryPaths?.clear()
+
     return {
       boundaryMarker: annotateBoundaryWithPreservedSegment(
         boundaryMarker,
@@ -1208,7 +1285,7 @@ async function streamCompactSummary({
   // prompt cache; other 3P providers are incompatible and would send
   // Anthropic-only params that they reject. The shared predicate makes this
   // safe to call from 3P provider paths.
-  const rawCompactModel = getGlobalConfig().compactModel
+  const rawCompactModel = resolveCompactModelOverride()
   const compactModel =
     rawCompactModel !== undefined
       ? parseUserSpecifiedModel(rawCompactModel)
@@ -1268,7 +1345,10 @@ async function streamCompactSummary({
         // Use a child AbortController that properly propagates parent aborts
         // (user ESC) and cleans up listeners automatically via createChildAbortController.
         const forkAbortController = context.abortController
-          ? createChildAbortController(context.abortController)
+          ? createChildAbortController(context.abortController, undefined, {
+              subsystem: 'compact',
+              controllerRole: 'compact-fork',
+            })
           : new AbortController()
 
         let timeoutId: ReturnType<typeof setTimeout> | undefined
@@ -1298,7 +1378,7 @@ async function streamCompactSummary({
             }),
             new Promise<never>((_, reject) => {
               timeoutId = setTimeout(() => {
-                forkAbortController.abort()
+                requestCompactTimeoutAbort(forkAbortController)
                 reject(new Error('Compaction timed out'))
               }, COMPACT_TIMEOUT_MS)
             }),
@@ -1572,6 +1652,15 @@ export async function createPostCompactFileAttachments(
           fileReadingLimits: {
             maxTokens: POST_COMPACT_MAX_TOKENS_PER_FILE,
           },
+          // The restore read must not hit the readFileState dedup stub:
+          // the earlier read was compacted away, so a file_unchanged
+          // result would point at content the model no longer has. A
+          // fresh cache also keeps the restore read from mutating the
+          // live store.
+          readFileState: createFileStateCacheWithSizeLimit(
+            toolUseContext.readFileState.max,
+            toolUseContext.readFileState.maxSize,
+          ),
         },
         'tengu_post_compact_file_restore_success',
         'tengu_post_compact_file_restore_error',
