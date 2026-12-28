@@ -577,5 +577,7 @@ export const __test = {
   requestBodyContainsImages,
   getStreamIdleTimeoutMs,
   readWithIdleTimeout,
-  StreamIdleTimeoutError,
+  get StreamIdleTimeoutError() {
+    return StreamIdleTimeoutError
+  },
 }

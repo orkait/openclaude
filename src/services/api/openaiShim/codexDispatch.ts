@@ -222,10 +222,7 @@ export async function dispatchCodexRequest(options: {
     request,
     credentials,
     params,
-    defaultHeaders: {
-      ...defaultHeaders,
-      ...filterAnthropicHeaders(requestOptions?.headers),
-    },
+    defaultHeaders: {},
     signal: requestOptions?.signal,
   })
 }

@@ -2,14 +2,17 @@ import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+import { getPromptId, getSessionId, setPromptId } from '../../../bootstrap/state.js'
 import { acquireSharedMutationLock, releaseSharedMutationLock } from '../../../test/sharedMutationLock.js'
 import {
   type AnthropicStreamEvent,
   codexStreamToAnthropic,
+  collectCodexCompletedResponse,
   convertAnthropicMessagesToResponsesInput,
   convertCodexResponseToAnthropicMessage,
   convertSystemPrompt,
   convertToolsToResponsesTools,
+  performCodexRequest,
 } from '../codexShim.js'
 import { __test as webSearchToolTest } from '../../../tools/WebSearchTool/WebSearchTool.js'
 import { setToolHistoryCompressionEnabledOverrideForTest } from '../compressToolHistory.js'
@@ -406,6 +409,8 @@ describe('Codex provider config', () => {
   test('loads Codex credentials from auth.json fallback', async () => {
     const { resolveCodexApiCredentials } = await importFreshProviderConfigModule()
     const authPath = createTempAuthJson({
+      auth_mode: 'chatgpt',
+      openai_api_key: 'unrelated-api-key',
       tokens: {
         access_token: 'header.payload.signature',
         account_id: 'acct_test',
@@ -973,6 +978,86 @@ describe('Codex request translation', () => {
       | { type: 'function_call_output'; output: string }
       | undefined
     expect(output?.output).toBe('first block\nsecond block')
+  })
+
+  test.each([true, false])('retains completed items exactly once when terminal output is populated: %p', async populated => {
+    const item = { type: 'message', content: [{ type: 'output_text', text: 'OK' }] }
+    const events = [
+      { type: 'response.output_item.done', item },
+      { type: 'response.completed', response: { output: populated ? [item] : [] } },
+    ]
+    const response = new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(''))
+    const result = await collectCodexCompletedResponse(response)
+    expect(result.output).toEqual([item])
+  })
+
+  test('sends Codex Lite input and account-bound headers without foreign defaults', async () => {
+    const { resolveProviderRequest } = await importFreshProviderConfigModule()
+    const request = resolveProviderRequest({ model: 'codexplan', processEnv: {} })
+    const session = getSessionId()
+    const previous = getPromptId()
+    const states: Array<string | null> = []
+    const send = (accountId: string) => performCodexRequest({
+      request,
+      credentials: { source: 'auth.json', apiKey: 'test-access', accountId },
+      defaultHeaders: {
+        authorization: 'Bearer stale',
+        'ChatGPT-Account-ID': 'wrong',
+        'x-api-key': 'foreign-key',
+        Cookie: 'foreign-cookie',
+      },
+      params: {
+        model: request.resolvedModel,
+        messages: [{ role: 'user', content: 'hello' }],
+        system: 'instructions',
+        tools: [{ name: 'lookup', description: 'Look up a value' }],
+        max_tokens: 64,
+      },
+      fetcher: async (url, init) => {
+        expect(url).toBe('https://chatgpt.com/backend-api/codex/responses')
+        const headers = new Headers(init?.headers)
+        expect(headers.get('authorization')).toBe('Bearer test-access')
+        expect(headers.get('chatgpt-account-id')).toBe(accountId)
+        expect(headers.has('x-api-key')).toBe(false)
+        expect(headers.has('cookie')).toBe(false)
+        expect(headers.get('accept')).toBe('text/event-stream')
+        expect(headers.get('version')).toBe('0.180.0')
+        expect(headers.get('originator')).toBe('openclaude')
+        expect(headers.get('session-id')).toBe(session)
+        expect(headers.get('thread-id')).toBe(session)
+        expect(headers.get('x-client-request-id')).toBe(session)
+        expect(headers.get('x-openai-internal-codex-responses-lite')).toBe('true')
+        states.push(headers.get('x-codex-turn-state'))
+        const body = JSON.parse(String(init?.body))
+        expect(body).toMatchObject({
+          model: 'gpt-6.3-astra', stream: true, store: false,
+          prompt_cache_key: session, parallel_tool_calls: false, tool_choice: 'auto',
+          reasoning: { effort: 'high', context: 'all_turns' },
+          include: ['reasoning.encrypted_content'],
+          client_metadata: { session_id: session, thread_id: session, turn_id: getPromptId() },
+        })
+        expect(body).not.toHaveProperty('tools')
+        expect(body).not.toHaveProperty('instructions')
+        expect(body.input[0]).toMatchObject({
+          type: 'additional_tools', role: 'developer',
+          tools: [{ type: 'namespace', name: 'functions', tools: [{ name: 'lookup' }] }],
+        })
+        expect(body.input[1]).toMatchObject({ role: 'developer', content: [{ text: 'instructions' }] })
+        expect(body.input[2].role).toBe('user')
+        return new Response('', { headers: { 'x-codex-turn-state': 'server-state' } })
+      },
+    })
+    try {
+      setPromptId('turn-one')
+      await send('account-one')
+      await send('account-one')
+      await send('account-two')
+      setPromptId('turn-two')
+      await send('account-two')
+      expect(states).toEqual([null, 'server-state', null, null])
+    } finally {
+      setPromptId(previous)
+    }
   })
 
   test('keeps tool history uncompressed on the Codex transport (implicit prefix caching)', async () => {

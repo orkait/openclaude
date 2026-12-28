@@ -1,4 +1,7 @@
 import { APIError } from '@anthropic-ai/sdk'
+import { getCodexModel, isCodexBaseUrl } from '../../integrations/codexModels.js'
+import { codexSession } from './codexSession.js'
+import { openCodexSocket } from './codexSocket.js'
 import { buildAnthropicUsageFromRawUsage } from './cacheMetrics.js'
 import { fetchWithProxyRetry } from './fetchWithProxyRetry.js'
 import { stableStringifyJson } from '../../utils/stableStringify.js'
@@ -67,7 +70,7 @@ type ResponsesInputPart =
 type ResponsesInputItem =
   | {
       type: 'message'
-      role: 'user' | 'assistant'
+      role: 'user' | 'assistant' | 'developer'
       content: ResponsesInputPart[]
     }
   | {
@@ -639,58 +642,52 @@ export async function performCodexRequest(options: {
   // pressure is handled by the compaction machinery, as on the native
   // Anthropic transport.
   const plan = options.request.transport === 'chatgpt_plan'
-  const rawMessages = options.params.messages as Array<{
-    role?: string
-    message?: { role?: string; content?: unknown }
-    content?: unknown
-  }>
-  const input = convertAnthropicMessagesToResponsesInput(rawMessages)
+  const codex = !plan && isCodexBaseUrl(options.request.baseUrl)
+  const lite = codex ? getCodexModel(options.request.resolvedModel) : undefined
+  const input = convertAnthropicMessagesToResponsesInput(options.params.messages)
+  if (input.length === 0) {
+    input.push({ type: 'message', role: 'user', content: [{ type: 'input_text', text: '' }] })
+  }
+  const instructions = convertSystemPrompt(options.params.system)
+  if (codex && instructions) {
+    input.unshift({
+      type: 'message', role: 'developer',
+      content: [{ type: 'input_text', text: instructions }],
+    })
+  }
   const body: Record<string, unknown> = {
     model: options.request.resolvedModel,
-    input: input.length > 0
-      ? input
-      : [
-          {
-            type: 'message',
-            role: 'user',
-            content: [{ type: 'input_text', text: '' }],
-          },
-        ],
-    store: false,
     stream: true,
+    input,
+    store: false,
   }
 
-  const instructions = convertSystemPrompt(options.params.system)
-  if (instructions) {
-    body.instructions = instructions
-  }
+  if (!codex && instructions) body.instructions = instructions
 
   const toolChoice = convertToolChoice(options.params.tool_choice)
   if (toolChoice) {
     body.tool_choice = toolChoice
   }
 
-  if (options.params.tools && options.params.tools.length > 0) {
-    const convertedTools = convertToolsToResponsesTools(
-      options.params.tools as Array<{
-        name?: string
-        description?: string
-        input_schema?: Record<string, unknown>
-      }>,
-    )
-    if (convertedTools.length > 0) {
-      if (plan) {
-        // Plan preview accepts local functions as additional_tools input.
-        body.input = [{ type: 'additional_tools', role: 'developer', tools: convertedTools }, ...input]
-      } else {
-        body.tools = convertedTools
-      }
-      body.parallel_tool_calls = true
-      body.tool_choice ??= 'auto'
+  const functions = convertToolsToResponsesTools(options.params.tools ?? [])
+  if (functions.length > 0) {
+    if (plan || lite) {
+      const tools = lite
+        ? [{ type: 'namespace', name: 'functions', description: '', tools: functions }]
+        : functions
+      body.input = [{ type: 'additional_tools', role: 'developer', tools }, ...input]
+    } else {
+      body.tools = functions
     }
   }
-
-  if (options.request.reasoning) {
+  if (codex || functions.length > 0) {
+    body.parallel_tool_calls = !lite && functions.length > 0
+    body.tool_choice ??= 'auto'
+  }
+  if (lite) {
+    body.reasoning = { effort: options.request.reasoning?.effort ?? lite.effort, context: 'all_turns' }
+    body.text = { verbosity: 'low' }
+  } else if (options.request.reasoning) {
     body.reasoning = options.request.reasoning
   }
 
@@ -708,21 +705,39 @@ export async function performCodexRequest(options: {
     }
   }
 
-  const headers: Record<string, string> = {
+  const { accountId, apiKey } = options.credentials
+  const session = codex ? codexSession(accountId, apiKey, Boolean(lite)) : undefined
+  const headers: Record<string, string> = session?.headers ?? {
     'Content-Type': 'application/json',
     ...options.defaultHeaders,
-    Authorization: `Bearer ${options.credentials.apiKey}`,
-  }
-  if (options.credentials.accountId) {
-    headers['chatgpt-account-id'] = options.credentials.accountId
+    Authorization: `Bearer ${apiKey}`,
+    ...(accountId && { 'chatgpt-account-id': accountId }),
   }
   if (!plan) headers.originator ??= 'openclaude'
 
+  const url = `${options.request.baseUrl}/responses`
+  if (session) {
+    if (new URL(url).origin !== 'https://chatgpt.com') {
+      throw new Error('Codex requires the HTTPS ChatGPT endpoint')
+    }
+    body.prompt_cache_key = session.clientMetadata.session_id
+    body.client_metadata = session.clientMetadata
+    body.include = ['reasoning.encrypted_content']
+    if (lite && !options.fetcher) {
+      const socket = await openCodexSocket({
+        url: url.replace('https:', 'wss:'),
+        headers, body, signal: options.signal, remember: session.remember,
+      })
+      if (socket) return socket
+    }
+  }
+
   const response = await (options.fetcher ?? fetchWithProxyRetry)(
-    `${options.request.baseUrl}/responses`,
+    url,
     {
       method: 'POST',
       headers,
+      ...(codex && { redirect: 'error' }),
       // WHY: byte-identity required for implicit prefix caching on
       // OpenAI Responses API. See src/utils/stableStringify.ts.
       body: stableStringifyJson(body),
@@ -730,6 +745,7 @@ export async function performCodexRequest(options: {
     },
   )
 
+  if (response.ok) session?.remember(response.headers)
   if (!response.ok) {
     const errorBody = await response.text().catch(() => 'unknown error')
     let errorResponse: object | undefined
@@ -1031,8 +1047,12 @@ export async function collectCodexCompletedResponse(
   requireCompleted = false,
 ): Promise<CodexResponse> {
   let completedResponse: CodexResponse | undefined
+  const finishedItems: CodexOutputItem[] = []
 
   for await (const event of readSseEvents(response, signal)) {
+    if (event.event === 'response.output_item.done' && event.data.item) {
+      finishedItems.push(event.data.item)
+    }
     if (event.event === 'response.failed') {
       const msg = event.data?.response?.error?.message ??
         event.data?.error?.message ?? 'Codex response failed'
@@ -1059,6 +1079,9 @@ export async function collectCodexCompletedResponse(
     )
   }
 
+  if (!completedResponse.output?.length && finishedItems.length > 0) {
+    return { ...completedResponse, output: finishedItems }
+  }
   return completedResponse
 }
 

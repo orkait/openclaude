@@ -1399,16 +1399,16 @@ function resolveCodexAuthJsonCredentials(options: {
   }
 
   const apiKey = readNestedString(authJson, [
-    ['openai_api_key'],
-    ['openaiApiKey'],
-    ['access_token'],
-    ['accessToken'],
     ['tokens', 'access_token'],
     ['tokens', 'accessToken'],
+    ['access_token'],
+    ['accessToken'],
     ['auth', 'access_token'],
     ['auth', 'accessToken'],
     ['token', 'access_token'],
     ['token', 'accessToken'],
+    ['openai_api_key'],
+    ['openaiApiKey'],
   ])
   // OIDC identity tokens can carry the ChatGPT account id, but they are not
   // valid bearer credentials for Codex API requests.
@@ -1458,12 +1458,12 @@ export function resolveStoredCodexCredentials(options: {
   const { storedCredentials, envAccountId } = options
 
   return {
-    apiKey: storedCredentials.apiKey ?? storedCredentials.accessToken,
+    apiKey: storedCredentials.accessToken,
     accountId:
       envAccountId ??
       storedCredentials.accountId ??
-      parseChatgptAccountId(storedCredentials.idToken) ??
-      parseChatgptAccountId(storedCredentials.accessToken),
+      parseChatgptAccountId(storedCredentials.accessToken) ??
+      parseChatgptAccountId(storedCredentials.idToken),
     source: 'secure-storage',
   }
 }
