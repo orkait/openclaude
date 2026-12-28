@@ -37,6 +37,9 @@ import {
   resolveProviderRequest,
 } from '../../services/api/providerConfig.js'
 import { firstUsableCredential } from '../../services/api/credentialPool.js'
+import { codexModelOptions } from '../../integrations/codexModels.js'
+import { getAPIProvider } from '../../utils/model/providers.js'
+import { refreshCodexModels } from '../../services/api/codexDiscovery.js'
 import type { ProviderProfile } from '../../utils/config.js'
 import type { AppState } from '../../state/AppState.js'
 import { useAppState, useSetAppState } from '../../state/AppState.js'
@@ -92,6 +95,14 @@ export type ProviderProfileModelPickerMode = 'auto' | 'profile' | 'provider'
 export type ResolvedProviderProfileModelSurface = 'profile' | 'provider'
 
 type ModelDiscoveryContext =
+  | {
+      kind: 'codex'
+      routeLabel: 'Codex'
+      autoRefresh: boolean
+      canRefresh: boolean
+      discoveryState?: ModelPickerDiscoveryState
+      optionsOverride: ModelOption[]
+    }
   | {
       kind: 'descriptor'
       autoRefresh: boolean
@@ -572,7 +583,32 @@ async function loadDescriptorDiscoveryContext(
   }
 }
 
+function codexOptions(options: ModelOption[]) {
+  return filterModelOptionsByAllowlist([getDefaultOptionForUser(), ...options])
+}
+
+async function refreshCodexPicker() {
+  const result = await refreshCodexModels()
+  const state: ModelPickerDiscoveryState = result.source === 'live'
+    ? { tone: 'info', message: `Fetched ${result.options.length} Codex models.` }
+    : { tone: 'warning', message: `Codex refresh failed. Showing ${result.source} models.` }
+  return { options: codexOptions(result.options), state }
+}
+
 async function loadModelDiscoveryContext(): Promise<ModelDiscoveryContext | null> {
+  if (getAPIProvider() === 'codex') {
+    const allowed = !isEssentialTrafficOnly()
+    return {
+      kind: 'codex',
+      routeLabel: 'Codex',
+      autoRefresh: allowed,
+      canRefresh: allowed,
+      optionsOverride: codexOptions(codexModelOptions()),
+      discoveryState: allowed
+        ? { tone: 'info', message: 'Checking Codex models…' }
+        : { tone: 'warning', message: 'Codex discovery is disabled. Showing offline models.' },
+    }
+  }
   const routeId = getActiveRouteId()
   if (routeId && routeId !== 'anthropic') {
     const descriptorContext = await loadDescriptorDiscoveryContext(routeId)
@@ -908,6 +944,12 @@ function ModelPickerWrapper({
       tone: 'info',
     })
 
+    if (discoveryContext.kind === 'codex') {
+      const { options, state } = await refreshCodexPicker()
+      setOptionsOverride(options)
+      setDiscoveryState(state)
+      return
+    }
     if (discoveryContext.kind === 'descriptor') {
       const discoveryOptions = await getOpenAIDiscoveryRequestOptions(
         discoveryContext.routeId,
@@ -1268,6 +1310,9 @@ async function refreshModelsAndSummarize(): Promise<string> {
       : `${discoveryContext.routeLabel} uses a static model catalog; no refresh is needed.`
   }
 
+  if (discoveryContext.kind === 'codex') {
+    return (await refreshCodexPicker()).state.message
+  }
   if (discoveryContext.kind === 'descriptor') {
     const discoveryOptions = await getOpenAIDiscoveryRequestOptions(
       discoveryContext.routeId,

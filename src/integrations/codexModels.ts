@@ -1,9 +1,12 @@
-type CodexModel = {
+export type CodexModel = {
   id: string
   label: string
-  contextWindow: number
-  effort: 'low' | 'medium'
+  contextWindow?: number
+  effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+  lite: boolean
 }
+
+export const CODEX_PROTOCOL_VERSION = '0.180.0'
 
 export function isCodexBaseUrl(baseUrl: string | undefined): boolean {
   if (!baseUrl) return false
@@ -16,10 +19,10 @@ export function isCodexBaseUrl(baseUrl: string | undefined): boolean {
   }
 }
 
-type CodexDefaults = Pick<CodexModel, 'contextWindow' | 'effort'>
+type CodexDefaults = Pick<CodexModel, 'contextWindow' | 'effort' | 'lite'>
 
-const standard: CodexDefaults = { contextWindow: 272_000, effort: 'medium' }
-const extended: CodexDefaults = { contextWindow: 500_000, effort: 'low' }
+const standard: CodexDefaults = { contextWindow: 272_000, effort: 'medium', lite: true }
+const extended: CodexDefaults = { contextWindow: 500_000, effort: 'low', lite: true }
 
 export const CODEX_DEFAULT = {
   id: 'gpt-6.3-astra',
@@ -39,13 +42,41 @@ export const CODEX_MODELS: readonly CodexModel[] = [
   { id: 'gpt-5.6-luna', label: 'GPT-5.6 Luna', ...standard },
 ]
 
-export const CODEX_MODEL_OPTIONS = CODEX_MODELS.map(({ id, label, effort }) => ({
-  value: id,
-  label: id,
-  description: `${label} with ${effort} reasoning`,
-}))
+let catalog: { scope: string; profile?: string; models: readonly CodexModel[] } | undefined
+let generation = 0
+
+export function resetCodexCatalog() {
+  generation++
+  catalog = undefined
+}
+
+export function startCodexRefresh(scope: string) {
+  if (catalog?.scope !== scope) resetCodexCatalog()
+  const ticket = ++generation
+  const profile = process.env.OPENCLAUDE_PROVIDER_PROFILE_ENV_APPLIED_ID
+  return (models: readonly CodexModel[]) => {
+    if (ticket !== generation || profile !== process.env.OPENCLAUDE_PROVIDER_PROFILE_ENV_APPLIED_ID) return false
+    catalog = { scope, profile, models }
+    return true
+  }
+}
+
+export function liveCodexModels(scope?: string) {
+  if (catalog?.profile !== process.env.OPENCLAUDE_PROVIDER_PROFILE_ENV_APPLIED_ID) return undefined
+  if (scope !== undefined && catalog?.scope !== scope) return undefined
+  return catalog?.models
+}
+
+export function codexModelOptions(models = liveCodexModels() ?? CODEX_MODELS) {
+  return models.map(({ id, label, effort }) => ({
+    value: id,
+    label: id,
+    description: effort ? `${label} with ${effort} reasoning` : label,
+  }))
+}
 
 export function getCodexModel(model: string) {
   const id = model.trim().toLowerCase().split('?', 1)[0]
-  return CODEX_MODELS.find(entry => entry.id === id)
+  return liveCodexModels()?.find(entry => entry.id.toLowerCase() === id) ??
+    CODEX_MODELS.find(entry => entry.id === id)
 }

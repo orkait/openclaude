@@ -54,6 +54,28 @@ async function importFreshProvidersModule() {
   return import(`../providers.js?ts=${Date.now()}-${Math.random()}`)
 }
 
+test('a refreshed Codex account catalog replaces stale picker suggestions', async () => {
+  clearProviderEnv()
+  process.env.OPENCLAUDE_USE_OPENAI = '1'
+  process.env.OPENAI_BASE_URL = 'https://chatgpt.com/backend-api/codex'
+  process.env.OPENAI_MODEL = 'codexplan'
+  const { discoverCodexModels } = await import('../../../services/api/codexDiscovery.js')
+  const { resetCodexCatalog } = await import('../../../integrations/codexModels.js')
+  const { getModelOptions } = await import('../modelOptions.js')
+  try {
+    for (const slug of ['gpt-future', 'gpt-replacement']) {
+      await discoverCodexModels(
+        { source: 'env', accountId: 'test', apiKey: 'test' },
+        async () => Response.json({ models: [{ slug, visibility: 'list' }] }),
+      )
+      const values = getModelOptions().filter(option => option.value && !option.switchToProfileId)
+      expect(values.map(option => option.value)).toEqual([slug])
+    }
+  } finally {
+    resetCodexCatalog()
+  }
+})
+
 test('switching from Codex to a compatible gateway drops the Codex catalog', async () => {
   clearProviderEnv()
   process.env.OPENCLAUDE_USE_OPENAI = '1'

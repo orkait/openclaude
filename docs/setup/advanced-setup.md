@@ -83,12 +83,14 @@ so OpenClaude suppresses selected effort on those requests. Set
 ### Codex via ChatGPT auth
 
 `codexplan` maps to GPT-6.3 Astra on the Codex backend with high reasoning.
-Use `/model` to select a specific model, including `gpt-6.3-astra`, `gpt-6.2-sol`,
-`gpt-6.1-terra` and `gpt-6-luna`. Availability depends on your
+With Codex active, `/model` checks the signed-in account for visible models.
+Run `/model refresh` to fetch the latest list in the current session.
+The picker replaces old suggestions with the live result. If discovery fails,
+it labels the cached or offline suggestions. Availability depends on your
 [Codex plan and workspace](https://developers.openai.com/codex/models/).
 `codexspark` maps to GPT-5.3 Codex Spark for faster loops.
 
-For the built-in GPT-6 models and GPT-5.6 Luna, OpenClaude uses the
+For models advertising Responses Lite, OpenClaude uses the
 [Codex 0.180.0 Responses protocol](https://github.com/openai/codex/releases/tag/rust-v0.180.0).
 It opens a WebSocket first and falls back to HTTP streaming if the connection
 fails before submission. A disconnect after submission surfaces an error.

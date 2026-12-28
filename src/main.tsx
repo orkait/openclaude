@@ -86,7 +86,8 @@ import {
 import { getInitialFastModeSetting, isFastModeEnabled, prefetchFastModeStatus, resolveFastModeStatusFromCache } from './utils/fastMode.js';
 import { applyConfigEnvironmentVariables } from './utils/managedEnv.js';
 import { createSystemMessage, createUserMessage } from './utils/messages.js';
-import { isFirstPartyAnthropicBaseUrl } from './utils/model/providers.js';
+import { getAPIProvider, isFirstPartyAnthropicBaseUrl } from './utils/model/providers.js';
+import { isEssentialTrafficOnly } from './utils/privacyLevel.js';
 import { getPlatform } from './utils/platform.js';
 import { getBaseRenderOptions } from './utils/renderOptions.js';
 import { getSessionIngressAuthToken } from './utils/sessionIngressAuth.js';
@@ -2360,6 +2361,9 @@ async function run(): Promise<CommanderCommand> {
     // Same reasoning for a local OpenAI-compatible server: loopback discovery is cheap,
     // and it must be ready before the first /model render for local models to lead it.
     prefetchLocalModels();
+    if (!skipStartupPrefetches && getAPIProvider() === 'codex' && !isEssentialTrafficOnly()) {
+      void import('./services/api/codexDiscovery.js').then(({ refreshCodexModels }) => refreshCodexModels());
+    }
     void refreshStartupDiscoveryForActiveRoute();
 
     if (!skipStartupPrefetches) {
